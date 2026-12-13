@@ -344,9 +344,9 @@ class CastForegroundService : Service() {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                // Keepalive every 16.6 ms (60 Hz) keeps the CBR leaky bucket steady so motion
-                // after a static screen doesn't dump a 400+ KB frame spike!
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 16_666L)
+                // 33.3 ms (30 Hz) keepalive avoids double-firing 70-76 fps on 120 Hz Pixel displays
+                // while still keeping static UI responsive (CBR + QP floor already cap burst spikes).
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L)
                 // Strictly enforce CBR whenever the encoder advertises support (tiers 0 and 1).
                 if (tier <= 1) {
                     val cbrMode = when {
