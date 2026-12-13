@@ -9,4 +9,4 @@ Type=Application
 Categories=AudioVideo;Utility;
 Keywords=miracast;airplay;chromecast;cast;tv;display;wireless;monitor;slides;
 StartupNotify=true
-StartupWMClass=corpeti-cast
+StartupWMClass=dev.corpeti.Cast
