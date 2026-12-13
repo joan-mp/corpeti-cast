@@ -123,13 +123,13 @@ impl MpegTsMuxer {
     pub fn emit_pcr_heartbeat(&mut self, pcr_90k: u64, out: &mut Vec<u8>) -> bool {
         let need_pcr = self
             .last_pcr_90k
-            .map_or(true, |prev| pcr_90k > prev && pcr_90k.wrapping_sub(prev) >= 2_250);
+            .is_none_or(|prev| pcr_90k > prev && pcr_90k.wrapping_sub(prev) >= 2_250);
         if !need_pcr {
             return false;
         }
         let need_psi = self
             .last_psi_pcr_90k
-            .map_or(true, |last| pcr_90k.wrapping_sub(last) >= 9_000);
+            .is_none_or(|last| pcr_90k.wrapping_sub(last) >= 9_000);
         if need_psi {
             self.emit_pat(out);
             self.emit_pmt(out);
@@ -190,7 +190,7 @@ impl MpegTsMuxer {
         let need_psi = info.is_idr
             || self
                 .last_psi_pcr_90k
-                .map_or(true, |last| pcr_90k.wrapping_sub(last) >= 9_000);
+                .is_none_or(|last| pcr_90k.wrapping_sub(last) >= 9_000);
         if need_psi {
             self.emit_pat(out);
             self.emit_pmt(out);
@@ -356,11 +356,10 @@ impl MpegTsMuxer {
             .map(|s| (s.profile_idc, s.constraint_flags, s.level_idc))
             .unwrap_or((0x64, 0x00, 0x2A));
         if !self.video_is_hevc {
-            if let Some(prev) = self.last_pmt_avc_sig {
-                if prev != avc_sig {
+            if let Some(prev) = self.last_pmt_avc_sig
+                && prev != avc_sig {
                     self.pmt_version = (self.pmt_version + 1) & 0x1F;
                 }
-            }
             self.last_pmt_avc_sig = Some(avc_sig);
         }
 
@@ -634,11 +633,10 @@ impl TsDemuxer {
 
             // Check continuity counter for payload-bearing packets
             if has_payload && pid != 0x1FFF {
-                if let Some(prev) = self.last_cc[pid as usize] {
-                    if ((prev + 1) & 0x0F) != cc {
+                if let Some(prev) = self.last_cc[pid as usize]
+                    && ((prev + 1) & 0x0F) != cc {
                         self.cc_errors += 1;
                     }
-                }
                 self.last_cc[pid as usize] = Some(cc);
             }
 
@@ -666,26 +664,23 @@ impl TsDemuxer {
 
             match pid {
                 PID_PAT => events.push(TsDemuxPacket::Pat),
-                PID_PMT => {
-                    if pusi && !payload.is_empty() {
+                PID_PMT
+                    if pusi && !payload.is_empty() => {
                         let ptr = payload[0] as usize;
-                        if 1 + ptr < payload.len() {
-                            if let Some(pmt) = parse_pmt_section(&payload[1 + ptr..]) {
+                        if 1 + ptr < payload.len()
+                            && let Some(pmt) = parse_pmt_section(&payload[1 + ptr..]) {
                                 events.push(pmt);
                             }
-                        }
                     }
-                }
                 PID_VIDEO => {
                     if pusi {
-                        if let Some(pts) = self.video_pts.take() {
-                            if !self.video_acc.is_empty() {
+                        if let Some(pts) = self.video_pts.take()
+                            && !self.video_acc.is_empty() {
                                 events.push(TsDemuxPacket::VideoAu {
                                     pts_90k: pts,
                                     data: std::mem::take(&mut self.video_acc),
                                 });
                             }
-                        }
                         if let Some((pts, body)) = parse_pes_header(payload) {
                             self.video_pts = Some(pts);
                             self.video_acc.extend_from_slice(body);
@@ -713,14 +708,13 @@ impl TsDemuxer {
 
     pub fn flush(&mut self) -> Vec<TsDemuxPacket> {
         let mut events = Vec::new();
-        if let Some(pts) = self.video_pts.take() {
-            if !self.video_acc.is_empty() {
+        if let Some(pts) = self.video_pts.take()
+            && !self.video_acc.is_empty() {
                 events.push(TsDemuxPacket::VideoAu {
                     pts_90k: pts,
                     data: std::mem::take(&mut self.video_acc),
                 });
             }
-        }
         self.flush_audio(&mut events);
         events
     }

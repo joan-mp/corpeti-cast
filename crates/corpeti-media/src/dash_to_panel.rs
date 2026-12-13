@@ -110,11 +110,10 @@ pub fn plan_adopt(json: &str, primary_id: &str, new_id: &str, present_ids: &[Str
     };
     let before = map.clone();
     map.retain(|k, _| !k.starts_with(VIRTUAL_ID_PREFIX) || present_ids.iter().any(|p| p == k));
-    if new_id.starts_with(VIRTUAL_ID_PREFIX) {
-        if let Some(v) = map.get(primary_id).cloned() {
+    if new_id.starts_with(VIRTUAL_ID_PREFIX)
+        && let Some(v) = map.get(primary_id).cloned() {
             map.insert(new_id.to_string(), v);
         }
-    }
     (map != before).then(|| Value::Object(map).to_string())
 }
 

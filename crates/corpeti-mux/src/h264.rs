@@ -165,20 +165,18 @@ impl H264Normalizer {
         self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01, NAL_AUD, aud_byte]);
 
         // 2. If this is an IDR and missing inline SPS/PPS, inject cached ones right after AUD.
-        if info.is_idr && !info.has_sps {
-            if let Some(sps) = &self.cached_sps {
+        if info.is_idr && !info.has_sps
+            && let Some(sps) = &self.cached_sps {
                 self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
                 self.scratch.put_slice(sps);
                 info.has_sps = true;
             }
-        }
-        if info.is_idr && !info.has_pps {
-            if let Some(pps) = &self.cached_pps {
+        if info.is_idr && !info.has_pps
+            && let Some(pps) = &self.cached_pps {
                 self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
                 self.scratch.put_slice(pps);
                 info.has_pps = true;
             }
-        }
 
         // 3. Emit remaining NAL units (skipping duplicate AUDs and replacing inline SPS with
         //    the low-latency DPB-patched cached SPS when available!).
@@ -187,12 +185,11 @@ impl H264Normalizer {
                 continue;
             }
             self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
-            if nal.nal_type == NAL_SPS {
-                if let Some(ref sps) = self.cached_sps {
+            if nal.nal_type == NAL_SPS
+                && let Some(ref sps) = self.cached_sps {
                     self.scratch.put_slice(sps);
                     continue;
                 }
-            }
             self.scratch.put_slice(nal.data);
         }
 
@@ -272,7 +269,7 @@ impl<'a> BitReader<'a> {
         if ue % 2 == 0 {
             Some(-((ue / 2) as i32))
         } else {
-            Some(((ue + 1) / 2) as i32)
+            Some(ue.div_ceil(2) as i32)
         }
     }
 

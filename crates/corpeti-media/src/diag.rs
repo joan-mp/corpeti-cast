@@ -63,16 +63,15 @@ pub async fn collect_diagnostics() -> SystemDiagnostics {
         .output()
         .is_ok_and(|o| o.status.success());
 
-    if let Ok(conn) = Connection::system().await {
-        if let Ok(nm) = Proxy::new(
+    if let Ok(conn) = Connection::system().await
+        && let Ok(nm) = Proxy::new(
             &conn,
             "org.freedesktop.NetworkManager",
             "/org/freedesktop/NetworkManager",
             "org.freedesktop.NetworkManager",
         )
         .await
-        {
-            if let Ok(devs) = nm
+            && let Ok(devs) = nm
                 .call::<_, _, Vec<zbus::zvariant::OwnedObjectPath>>("GetDevices", &())
                 .await
             {
@@ -84,17 +83,13 @@ pub async fn collect_diagnostics() -> SystemDiagnostics {
                         "org.freedesktop.NetworkManager.Device",
                     )
                     .await
-                    {
-                        if let Ok(30u32) = d.get_property::<u32>("DeviceType").await {
+                        && let Ok(30u32) = d.get_property::<u32>("DeviceType").await {
                             diag.nm_wifi_p2p_available = true;
                             diag.wifi_p2p_interface = d.get_property::<String>("Interface").await.ok();
                             break;
                         }
-                    }
                 }
             }
-        }
-    }
 
     diag.firewall_rtsp_status = probe_firewall_rtsp_status();
     diag
@@ -106,11 +101,10 @@ fn port_list_allows_tcp(ports_output: &str, port: u16) -> bool {
             continue;
         };
         if let Some((start_s, end_s)) = spec.split_once('-') {
-            if let (Ok(start), Ok(end)) = (start_s.parse::<u16>(), end_s.parse::<u16>()) {
-                if port >= start && port <= end {
+            if let (Ok(start), Ok(end)) = (start_s.parse::<u16>(), end_s.parse::<u16>())
+                && port >= start && port <= end {
                     return true;
                 }
-            }
         } else if spec.parse::<u16>() == Ok(port) {
             return true;
         }
@@ -132,8 +126,8 @@ fn probe_firewall_rtsp_status() -> String {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_else(|| "default".into());
-        if let Ok(out) = Command::new("firewall-cmd").arg("--list-ports").output() {
-            if out.status.success() {
+        if let Ok(out) = Command::new("firewall-cmd").arg("--list-ports").output()
+            && out.status.success() {
                 let ports = String::from_utf8_lossy(&out.stdout);
                 if port_list_allows_tcp(&ports, 7236) {
                     return format!("OK (firewalld zone '{zone}' allows inbound TCP 7236)");
@@ -142,7 +136,6 @@ fn probe_firewall_rtsp_status() -> String {
                     "WARNING: firewalld zone '{zone}' may block inbound TCP 7236 (run: sudo firewall-cmd --add-port=7236/tcp --permanent && sudo firewall-cmd --reload)"
                 );
             }
-        }
         return format!(
             "firewalld active (zone '{zone}') — ensure inbound TCP 7236 is allowed for Miracast RTSP"
         );

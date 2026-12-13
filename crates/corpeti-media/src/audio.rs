@@ -71,11 +71,10 @@ pub fn cleanup_stale_virtual_sinks() {
         let Some(mod_name) = parts.next() else {
             continue;
         };
-        if mod_name == "module-null-sink" && line.contains("sink_name=corpeti_cast_") {
-            if run_pactl(&["unload-module", mod_id]).is_ok() {
+        if mod_name == "module-null-sink" && line.contains("sink_name=corpeti_cast_")
+            && run_pactl(&["unload-module", mod_id]).is_ok() {
                 info!("Cleaned up stale PipeWire virtual sink module {}", mod_id);
             }
-        }
     }
 }
 
@@ -99,8 +98,7 @@ impl AudioRouterHandle {
             debug!("Saved previous default audio sink: {:?}", previous_default_sink);
 
             let safe_tv = tv_name
-                .replace('\'', "")
-                .replace('"', "")
+                .replace(['\'', '"'], "")
                 .trim()
                 .to_string();
             let display_name = if safe_tv.is_empty() {

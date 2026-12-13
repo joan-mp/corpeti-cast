@@ -14,6 +14,7 @@ pub fn default_ipc_socket_path() -> PathBuf {
 /// Request sent from CLI / GUI to `corpeti-castd`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonRequest {
     Ping,
     ListDevices,
@@ -81,6 +82,7 @@ pub struct SystemDiagnostics {
 /// Response returned by `corpeti-castd`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonResponse {
     Ok {
         message: String,

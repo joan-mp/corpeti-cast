@@ -379,19 +379,17 @@ fn parse_mdns_mice_response(pkt: &[u8]) -> Option<(String, u16)> {
             saw_display_service = true;
             if rtype == 12 {
                 // PTR
-                if let Some((target, _)) = read_dns_name(pkt, rdata_start) {
-                    if let Some(instance) = target.split("._display").next().or_else(|| target.split("._miracast").next()) {
+                if let Some((target, _)) = read_dns_name(pkt, rdata_start)
+                    && let Some(instance) = target.split("._display").next().or_else(|| target.split("._miracast").next()) {
                         matched_name = Some(instance.to_string());
                     }
-                }
             } else if rtype == 33 && rdlen >= 6 {
                 // SRV
                 matched_port = u16::from_be_bytes([pkt[rdata_start + 4], pkt[rdata_start + 5]]);
-                if matched_name.is_none() {
-                    if let Some(instance) = rr_name.split('.').next() {
+                if matched_name.is_none()
+                    && let Some(instance) = rr_name.split('.').next() {
                         matched_name = Some(instance.to_string());
                     }
-                }
             }
         }
         pos = rdata_end;

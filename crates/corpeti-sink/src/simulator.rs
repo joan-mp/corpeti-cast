@@ -202,22 +202,19 @@ pub async fn run_sink_simulator(
     let start_loop = Instant::now();
     let mut m13_triggered = false;
     while !stop.load(Ordering::Relaxed) {
-        if let Some(max_dur) = cfg.max_duration {
-            if start_loop.elapsed() >= max_dur {
+        if let Some(max_dur) = cfg.max_duration
+            && start_loop.elapsed() >= max_dur {
                 break;
             }
-        }
-        if !m13_triggered {
-            if let Some(delay) = cfg.trigger_m13_after {
-                if start_loop.elapsed() >= delay {
+        if !m13_triggered
+            && let Some(delay) = cfg.trigger_m13_after
+                && start_loop.elapsed() >= delay {
                     m13_triggered = true;
                     *m13_sent_at.lock() = Some(Instant::now());
                     if let Err(e) = rtsp.request_idr().await {
                         warn!("Sink M13 IDR request failed: {}", e);
                     }
                 }
-            }
-        }
         match rtsp.poll_once(Duration::from_millis(50)).await {
             Ok(true) => {}
             Ok(false) => break,
@@ -258,11 +255,10 @@ fn handle_demux_event(
             let has_sps = nals.iter().any(|n| n.nal_type == NAL_SPS);
             let has_pps = nals.iter().any(|n| n.nal_type == NAL_PPS);
             let is_idr = nals.iter().any(|n| n.nal_type == NAL_IDR);
-            if sps_info.is_none() {
-                if let Some(sps) = nals.iter().find(|n| n.nal_type == NAL_SPS) {
+            if sps_info.is_none()
+                && let Some(sps) = nals.iter().find(|n| n.nal_type == NAL_SPS) {
                     *sps_info = parse_sps_basic(sps.data);
                 }
-            }
             if is_idr {
                 stats.idr_frames_received += 1;
                 if !(has_sps && has_pps) {

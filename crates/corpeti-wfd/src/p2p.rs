@@ -363,14 +363,13 @@ impl WifiP2pSession {
     }
 
     pub async fn disconnect(self) {
-        if let Ok(conn) = Connection::system().await {
-            if let Ok(nm) = Proxy::new(&conn, NM_SERVICE, NM_PATH, NM_IFACE).await {
+        if let Ok(conn) = Connection::system().await
+            && let Ok(nm) = Proxy::new(&conn, NM_SERVICE, NM_PATH, NM_IFACE).await {
                 let _ = nm
                     .call::<_, _, ()>("DeactivateConnection", &(self.active_conn_path,))
                     .await;
                 info!("Disconnected Wi-Fi Direct P2P group");
             }
-        }
     }
 }
 
@@ -389,13 +388,11 @@ async fn read_active_conn_ipv4(conn: &Connection, active_proxy: &Proxy<'_>) -> O
     .ok()?;
     let addr_data: Vec<HashMap<String, OwnedValue>> = ip4.get_property("AddressData").await.ok()?;
     for entry in addr_data {
-        if let Some(val) = entry.get("address") {
-            if let Ok(s) = <&str>::try_from(val) {
-                if let Ok(ip) = s.parse::<IpAddr>() {
+        if let Some(val) = entry.get("address")
+            && let Ok(s) = <&str>::try_from(val)
+                && let Ok(ip) = s.parse::<IpAddr>() {
                     return Some(ip);
                 }
-            }
-        }
     }
     None
 }
