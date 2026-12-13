@@ -247,6 +247,7 @@ async fn main() -> Result<()> {
                 yes_no(d.nm_wifi_p2p_available),
                 d.wifi_p2p_interface.as_deref().unwrap_or("none")
             );
+            println!("Firewall (RTSP 7236):   {}", d.firewall_rtsp_status);
         }
         Commands::Monitors => {
             let mons = DisplayManager::list_monitors().await?;

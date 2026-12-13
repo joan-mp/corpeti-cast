@@ -1,121 +1,177 @@
 # Corpeti Cast
 
-**Apple-AirPlay-grade, ultra-low-latency universal Miracast (WFD R1/R2 + MS-MICE) & Presentation caster for Linux, built in Rust.**
+**AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux, built in Rust with native GNOME integration.**
 
-> **6.09 ms** source-to-wire 1080p60 pipeline latency · **13 µs** pure-Rust WFD MPEG-TS muxer · **0.9994 SSIM** visual fidelity · **0 ms** uncompressed LPCM 48kHz audio · Native GNOME Display Settings virtual monitor · Google Slides Presenter Mode.
+Designed to turn a Miracast TV into a genuinely usable wireless secondary monitor — with hardware zero-copy DMA-BUF encoding, a bespoke pure-Rust MPEG-TS/RTP pipeline, native GNOME Display Settings integration, and native PipeWire system volume picker audio.
 
-See [PERFORMANCE_STUDY.md](PERFORMANCE_STUDY.md) for the full bottleneck analysis and empirical benchmarks on AMD Radeon 880M (Fedora 45).
+See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck study and empirical benchmarks.
 
 ---
 
 ## Key Features
 
-- **Hardware Zero-Copy Video Pipeline**: Dynamic in-process AMD/Intel VA-API (`vah264enc` High Profile L4.2 & WFD-R2 `vah265enc` H.265/HEVC), NVIDIA NVENC, and tuned x264 fallback — zero `-devel` C header packages required to compile!
-- **Bespoke Zero-Latency Pure-Rust Muxer & Smooth RTP Pacer** (`corpeti-mux`):
-  - Eliminates GStreamer `mpegtsmux`'s 50–150 ms collectpads holdback (**13 µs** median mux time).
-  - Exact WFD Table 6-1 PID layout (`PAT=0x0000`, `PMT=0x0100`, `PCR=0x1000`, `Video=0x1011`, `Audio=0x1100`), guaranteed `AUD` + inline `SPS/PPS` on every IDR, `b-frames=0`, `ref-frames=1`.
-  - Microsecond-paced 7-TS-packet (1316-byte) MTU-safe RTP datagrams marked with **`IP_TOS = 0x88` (DSCP AF41 / Wi-Fi 802.11e WMM `AC_VI` Video priority)**.
-- **Universal Miracast + LAN MICE + Modular Discovery** (`corpeti-wfd`):
-  - **Wi-Fi Direct (P2P)** via NetworkManager D-Bus with WFA WFD Information Elements (5 GHz preferred, PBC & PIN WPS).
-  - **MS-MICE (Miracast over Infrastructure)** via mDNS (`_display._tcp.local`) + TCP 7250 binary TLV signaling — cast over existing 5GHz/6GHz Wi-Fi or Ethernet with zero Wi-Fi disconnection!
-  - **Chromecast / Google TV Discovery** (`_googlecast._tcp.local`) plugged into the modular `DiscoveryProvider` trait.
-- **Native System Display Integration**:
-  - **Extend Mode**: Uses `org.gnome.Mutter.ScreenCast.RecordVirtual` + `DisplayConfig` to create a **real virtual monitor** detected directly in **GNOME Settings -> Displays** (with Left/Right/Above/Below placement, 1080p60/1440p60, and HiDPI scaling). Automatically falls back to XDG Desktop Portal on KDE/Hyprland/Sway. With the Dash to Panel extension enabled, the virtual monitor gets the same panel layout as your primary monitor for the duration of the cast; without it, nothing is changed.
-  - **Mirror Mode**: Direct zero-copy physical monitor capture.
-  - **Single Window Private Mode**: Streams ONLY a chosen application window (hiding desktop, notifications, and notes).
-- **Live-Switchable PipeWire Audio Routing**:
-  - Creates a named PipeWire virtual sink (`Corpeti Cast (<TV Name>)`) using uncompressed **48kHz 16-bit LPCM (0 ms latency)** or **AAC-LC**.
-  - Switch live mid-cast with zero video interruption between **Route to TV**, **Keep Local Speakers**, and **App-Only TV Sink** (route individual apps in GNOME Sound Settings). Always restores your previous default audio sink on disconnect.
-- **Chromecast-Like Presentation & Google Slides Mode**:
-  - `corpeti-cast present <google-slides-url>` automatically opens a clean fullscreen presentation deck on the Virtual TV Monitor AND opens Speaker Notes on your laptop screen!
-  - Also supports **YouTube Cinema** mode, **Freeze / Hold Slide** (edit privately while TV holds the slide!), and **Blank TV (Privacy Curtain)**!
-- **AirPlay-Style GNOME Integration**:
-  - Native Rust desktop GUI (`corpeti-cast-gui`), background daemon (`corpeti-castd`), CLI (`corpeti-cast`), systemd user service, `.desktop` launcher, and a **GNOME Shell Quick Settings Menu Toggle** right next to Wi-Fi/Bluetooth/Sound!
+- **Ultra-Low-Latency Hardware Video Pipeline**:
+  - Dynamic in-process AMD/Intel VA-API (`vah264enc` High Profile L4.2 & WFD-R2 `vah265enc` H.265/HEVC), NVIDIA NVENC, and x264 fallback — no C `-devel` headers required to build.
+  - Pure-Rust WFD MPEG-TS muxer (`corpeti-mux`, ~13 µs median mux time) eliminating GStreamer `mpegtsmux`'s 50–150 ms collectpads holdback.
+  - Pure-Rust H.264 SPS VUI patch (`max_dec_frame_buffering = 1`) and 20 ms default video playout delay (`10–500 ms` configurable) plus MS-WFDPE low-latency sink signaling.
+  - Microsecond-paced 7-TS-packet (1316-byte) RTP/UDP bursts marked with `IP_TOS = 0x88` (DSCP AF41 / Wi-Fi WMM Video priority).
+- **Native Display Modes & Zero-Disconnect Live Switching**:
+  - **Extend**: Creates a real virtual monitor via `org.gnome.Mutter.ScreenCast.RecordVirtual` + `DisplayConfig` that appears directly in **GNOME Settings → Displays** (preserving your laptop's fractional HiDPI scale and Dash to Panel layout).
+  - **Mirror**: Zero-copy physical monitor capture, preserving aspect ratio with black bars by default (optional Stretch toggle in Advanced Settings).
+  - **Window**: Private single-window capture via XDG Desktop Portal with accurate HiDPI cursor rendering and aspect-ratio preservation.
+  - **Live Mode Switching**: Switch between **Extend ↔ Mirror ↔ Window** mid-cast from the GUI, GNOME Quick Settings, or CLI (`corpeti-cast mode ...`) without disconnecting the TV.
+- **Native System Volume Picker Audio**:
+  - Registers your casted TV directly in PipeWire as a selectable output device (with TV name, display icon, and system volume slider control).
+  - Switch between laptop speakers/headphones and the TV directly from the **GNOME top-right volume picker** — zero competing in-app audio toggles.
+  - Streams uncompressed **48 kHz 16-bit LPCM (0 ms codec latency)** or **AAC-LC**, and automatically restores your speakers on disconnect.
+- **Native GNOME Desktop Integration**:
+  - Clean **GTK4 + libadwaita** desktop app (`corpeti-cast-gui`) with standard GNOME window controls, rounded corners, and main-screen mode switcher.
+  - Minimal **GNOME Shell Quick Settings** menu tile (device list, Extend/Mirror/Window live toggle, Settings, Disconnect).
+  - Background `corpeti-castd` systemd user daemon shared cleanly across the GUI, Quick Settings widget, and CLI.
 
 ---
 
-## Quick Start
+## Platform & Hardware Compatibility
 
-### 1. Build & Install Desktop Integration (Recommended)
+| Component | Status | Notes |
+| --- | --- | --- |
+| **GNOME Wayland (45–52) + PipeWire** | **Tier 1 (Verified)** | Full native Mutter virtual monitor, Quick Settings widget, GTK4/libadwaita GUI |
+| **KDE Plasma / Hyprland / Sway** | **Tier 2 (Portal)** | Mirror & Window via XDG Desktop Portal; Extend requires Portal virtual output (`types=4`) |
+| **AMD GPU (VA-API `vah264enc`)** | **Verified** | Zero-copy DMA-BUF 1080p60 tested on Radeon 880M (VCN 4.0) |
+| **Intel GPU (VA-API `vah264enc`)** | **Expected to work** | Uses the same GStreamer VA-API DMA-BUF path — community reports welcome! |
+| **NVIDIA GPU (`nvh264enc`)** | **Experimental** | Pipeline implemented, untested on real NVIDIA hardware — testers welcome! |
+| **LG webOS over LAN (MS-MICE)** | **Verified** | Tested on LG OLED65GX6LA (`1080p60` & `720p60` LPCM) |
+| **Wi-Fi Direct P2P (Samsung / Roku / Fire TV / Dongles)** | **Experimental** | NetworkManager P2P + WFD IE implemented, needs real-device testing |
+| **H.265 / HEVC (WFD-R2)** | **Experimental** | Implemented with automatic fallback to H.264 High Profile on WFD-R1 TVs |
 
-Stop casting before installing. Restarting the daemon ends any active cast.
+Tested on a different TV or GPU? Please share your `corpeti-cast diag` and M3/M4 negotiation logs using the **TV / GPU Compatibility Report** issue template!
+
+---
+
+## Prerequisites
+
+You need a Rust toolchain (`cargo` via [rustup.rs](https://rustup.rs)) plus standard PipeWire, GStreamer, and GTK4/libadwaita runtime packages:
+
+### Fedora (41–45+)
+```bash
+sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good \
+  gstreamer1-plugins-bad-free pipewire-gstreamer pipewire-utils \
+  gtk4 libadwaita python3-gobject
+```
+
+### Ubuntu / Debian (24.04+)
+```bash
+sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pipewire \
+  pulseaudio-utils libgtk-4-1 libadwaita-1-0 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
+```
+
+### Arch Linux
+```bash
+sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
+  gst-plugin-pipewire libpulse gtk4 libadwaita python-gobject
+```
+
+---
+
+## Firewall Configuration
+
+Miracast receivers connect **inbound** to your PC on **TCP port 7236** (WFD RTSP), and LAN discovery uses **UDP 5353** (mDNS).
+
+- **Fedora Workstation** allows `1025-65535/tcp` by default, so no firewall change is usually needed.
+- On stricter `firewalld` zones (`public`, `home`, etc.):
+  ```bash
+  sudo firewall-cmd --add-port=7236/tcp --permanent
+  sudo firewall-cmd --add-service=mdns --permanent
+  sudo firewall-cmd --reload
+  ```
+- On Ubuntu/Debian with `ufw`:
+  ```bash
+  sudo ufw allow 7236/tcp
+  sudo ufw allow 5353/udp
+  ```
+
+Run `corpeti-cast diag` after installing to verify GPU encoding, PipeWire, Mutter/Portal, and firewall readiness automatically.
+
+---
+
+## Install & Uninstall
+
+Stop any active cast before reinstalling.
 
 ```bash
 ./scripts/install.sh
 ```
 
-The installer builds the release binaries, copies them to `~/.local/bin` and installs the GNOME launcher and Quick Settings tile. It enables the `corpeti-castd` user service and starts or restarts it with the new binary.
+This builds `corpeti-cast` and `corpeti-castd`, installs them along with the native GTK4/libadwaita `corpeti-cast-gui` to `~/.local/bin`, sets up the desktop entry, icon, `corpeti-castd` systemd user service, and (on GNOME) the Quick Settings extension.
 
-### 2. GUI
+> On GNOME Wayland, log out and back in once after first install so GNOME Shell loads the Quick Settings extension.
+
+To uninstall cleanly:
 ```bash
-corpeti-cast-gui
+./scripts/uninstall.sh
 ```
 
-### 3. CLI Examples
+---
+
+## Usage
+
+### GUI & Quick Settings
+- Open **Corpeti Cast** from your application launcher (or `corpeti-cast-gui`), or use the top-right **Screen Cast** tile in GNOME Quick Settings.
+- Pick a display, choose **Extend / Mirror / Window** (can be switched live mid-cast with zero disconnect), and click **Connect**.
+- Switch audio output between native speakers and your TV directly in the **system volume picker**.
+
+### CLI Examples
 ```bash
-# Check GPU zero-copy VA-API, Mutter virtual monitor, PipeWire, and Wi-Fi P2P readiness
+# Check GPU zero-copy VA-API, Mutter/Portal, PipeWire, Wi-Fi P2P, and firewall readiness
 corpeti-cast diag
 
-# Scan for Miracast P2P, LAN MS-MICE, and Chromecast displays
+# Scan for Miracast displays (LAN MS-MICE + Wi-Fi Direct P2P)
 corpeti-cast scan
 
-# Cast as a 720p60 silky-smooth motion extended virtual monitor (ideal on WFD-R1 TVs like LG webOS)
-corpeti-cast cast "Living Room TV" --mode extend --width 1280 --height 720 --fps 60 --audio tv
+# Cast as a 1080p60 extended virtual monitor
+corpeti-cast cast "Living Room TV" --mode extend --width 1920 --height 1080 --fps 60
 
-# Cast as a razor-sharp 1080p30 desktop text extended monitor (or 1080p60 on bit-8 TVs)
-corpeti-cast cast "Living Room TV" --mode extend --width 1920 --height 1080 --fps 30 --audio tv
+# Cast in Mirror mode (keeps aspect ratio with black bars by default; pass --stretch to fill)
+corpeti-cast cast "Living Room TV" --mode mirror
 
-# Cast in Mirror mode, keeping audio on local headphones
-corpeti-cast cast "Living Room TV" --mode mirror --audio local
-
-# Cast ONLY a single private window
+# Cast a single private window
 corpeti-cast cast "Living Room TV" --mode window
 
-# Switch audio routing live mid-cast (no video interruption!)
-corpeti-cast audio local
-corpeti-cast audio tv
-corpeti-cast audio virtual
+# Switch Extend <-> Mirror <-> Window LIVE without disconnecting!
+corpeti-cast mode mirror
+corpeti-cast mode extend
+corpeti-cast mode window
 
-# Chromecast-style Google Slides presentation (fullscreen deck on TV + Speaker Notes on laptop!)
-corpeti-cast present "https://docs.google.com/presentation/d/YOUR_SLIDE_ID/edit" --notes
-
-# Hold current slide on TV while you edit privately on your laptop, or blank TV screen
-corpeti-cast freeze on
-corpeti-cast freeze off
-corpeti-cast blank on
-corpeti-cast blank off
+# Freeze current frame or blank TV screen without disconnecting
+corpeti-cast freeze on && corpeti-cast freeze off
+corpeti-cast blank on  && corpeti-cast blank off
 
 # Live telemetry & clean disconnect
 corpeti-cast status --watch
 corpeti-cast stop
 ```
 
-### Tuning TV-side latency
+### Tuning Latency
+The local encode/mux/pace path is a few milliseconds; most remaining delay is TV-side buffering:
+- `--playout-ms <10–500>` (default `20`): how far video PTS leads PCR. Lower = less TV buffering; increase (e.g. `40`–`60`) on congested 2.4 GHz Wi-Fi if you see stutter.
+- `--sink-latency low|normal|high|off` (default `low`): requests MS-WFDPE low-latency receiver buffering on compatible MS-MICE sinks.
+- Enable **Game Mode** on your TV's Screen Share input if available for the lowest glass-to-glass latency.
 
-The sender path is a few milliseconds; most glass-to-glass delay is spent waiting at the TV. Two controls change that:
-
-- `--playout-ms <30–500>` (default 80): how far each frame's presentation time leads the stream clock. A TV that honours timestamps adds exactly this delay. Step it down (80 → 60 → 45 → 30) and keep the lowest value with no stutter, dropped frames or audio clicks. Every timestamp still leads the clock by at least 10 ms, enough to send the largest keyframe.
-- `--sink-latency low|normal|high|off` (default `low`): asks MS-MICE sinks that implement `microsoft_latency_management_capability` (MS-WFDPE §2.4.1.1) to keep their own buffering under 50 ms. The log says whether the TV accepted it.
-
-For casts started from the GUI, set the same values on the daemon and restart it between casts. When set, these variables override the CLI flags for every cast the daemon runs. Run `systemctl --user unset-environment CORPETI_PLAYOUT_MS CORPETI_SINK_LATENCY` and restart the daemon to go back to the defaults.
-
+For GUI/Quick Settings casts, you can override defaults on the daemon:
 ```bash
 systemctl --user set-environment CORPETI_PLAYOUT_MS=40 CORPETI_SINK_LATENCY=low
 systemctl --user restart corpeti-castd
 ```
 
-Use 720p60 rather than 1080p30 on TVs without a 1080p60 mode, and use the TV's Game picture mode if it is available for screen sharing.
-
-### 4. Local Miracast Sink Simulator & End-to-End Benchmark
-Test everything autonomously without needing a TV powered on:
+### Local Sink Simulator & Benchmark
+Test end-to-end without a physical TV:
 ```bash
-# Run the full 1080p60 latency, throughput, PSNR/SSIM, ffprobe & M13 IDR benchmark suite
+# Full 1080p60 throughput, latency, PSNR/SSIM & M13 IDR benchmark suite
 corpeti-cast bench --duration 5
 
-# Or run the built-in Miracast Sink simulator in one terminal...
+# Or run the built-in Miracast sink simulator and cast to localhost:7250
 corpeti-cast sink --bind 127.0.0.1 --mice-port 7250 --rtp-port 19000
-
-# ...and cast to it from another terminal (or from corpeti-cast-gui Direct IP 127.0.0.1:7250)!
 corpeti-cast cast 127.0.0.1:7250 --standalone --synthetic
 ```
 
@@ -127,19 +183,28 @@ corpeti-cast cast 127.0.0.1:7250 --standalone --synthetic
 corpeti-cast/
 ├── crates/
 │   ├── corpeti-core/     # Shared config, device/protocol traits, telemetry & IPC types
-│   ├── corpeti-mux/      # Pure-Rust WFD MPEG-TS muxer/demuxer, H.264 normalizer, RTP microsecond pacer
-│   ├── corpeti-wfd/      # WFD RTSP 1.0 (M1–M16), MS-MICE signaling, Wi-Fi P2P NM D-Bus, Chromecast mDNS
-│   ├── corpeti-media/    # Dynamic libloading VA-API/HEVC encoder, Mutter/Portal virtual monitor, PipeWire audio, Slides presenter
-│   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous latency/PSNR/SSIM benchmark suite
+│   ├── corpeti-mux/      # Pure-Rust WFD MPEG-TS muxer/demuxer, H.264 SPS/AUD normalizer, RTP pacer
+│   ├── corpeti-wfd/      # WFD RTSP 1.0 (M1–M16), MS-MICE signaling, Wi-Fi P2P NM D-Bus
+│   ├── corpeti-media/    # Dynamic VA-API/HEVC encoder, Mutter/Portal capture, PipeWire audio, Dash to Panel sync
+│   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous benchmark suite
 │   ├── corpeti-daemon/   # `corpeti-castd` background daemon & Unix socket JSON-RPC server
-│   ├── corpeti-cli/      # `corpeti-cast` CLI
-│   └── corpeti-gui/      # `corpeti-cast-gui` native Wayland/X11 Rust GUI (eframe/egui)
+│   └── corpeti-cli/      # `corpeti-cast` CLI
 ├── packaging/
+│   ├── gui/corpeti-cast-gui.py                  # Native GTK4 + libadwaita desktop GUI
+│   ├── gnome-extension/corpeti-cast@corpeti.dev/ # GNOME Shell Quick Settings tile
 │   ├── corpeti-castd.service
 │   ├── corpeti-cast.desktop
-│   ├── corpeti-cast.svg
-│   └── gnome-extension/corpeti-cast@corpeti.dev/
+│   └── corpeti-cast.svg
 ├── scripts/
-│   └── install.sh
-└── PERFORMANCE_STUDY.md
+│   ├── install.sh
+│   └── uninstall.sh
+├── docs/
+│   ├── PERFORMANCE_STUDY.md
+│   └── Corpeti-Cast-LG-Fix-Plan.md
+├── LICENSE-MIT
+└── LICENSE-APACHE
 ```
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

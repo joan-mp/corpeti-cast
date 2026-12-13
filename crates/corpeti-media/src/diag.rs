@@ -96,7 +96,69 @@ pub async fn collect_diagnostics() -> SystemDiagnostics {
         }
     }
 
+    diag.firewall_rtsp_status = probe_firewall_rtsp_status();
     diag
+}
+
+fn port_list_allows_tcp(ports_output: &str, port: u16) -> bool {
+    for tok in ports_output.split_whitespace() {
+        let Some(spec) = tok.strip_suffix("/tcp") else {
+            continue;
+        };
+        if let Some((start_s, end_s)) = spec.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.parse::<u16>(), end_s.parse::<u16>()) {
+                if port >= start && port <= end {
+                    return true;
+                }
+            }
+        } else if spec.parse::<u16>() == Ok(port) {
+            return true;
+        }
+    }
+    false
+}
+
+fn probe_firewall_rtsp_status() -> String {
+    // 1. Check firewalld (Fedora / RHEL / openSUSE / Arch)
+    let fw_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "firewalld"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if fw_active {
+        let zone = Command::new("firewall-cmd")
+            .arg("--get-default-zone")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "default".into());
+        if let Ok(out) = Command::new("firewall-cmd").arg("--list-ports").output() {
+            if out.status.success() {
+                let ports = String::from_utf8_lossy(&out.stdout);
+                if port_list_allows_tcp(&ports, 7236) {
+                    return format!("OK (firewalld zone '{zone}' allows inbound TCP 7236)");
+                }
+                return format!(
+                    "WARNING: firewalld zone '{zone}' may block inbound TCP 7236 (run: sudo firewall-cmd --add-port=7236/tcp --permanent && sudo firewall-cmd --reload)"
+                );
+            }
+        }
+        return format!(
+            "firewalld active (zone '{zone}') — ensure inbound TCP 7236 is allowed for Miracast RTSP"
+        );
+    }
+
+    // 2. Check ufw (Ubuntu / Debian)
+    let ufw_active = Command::new("systemctl")
+        .args(["is-active", "--quiet", "ufw"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ufw_active {
+        return "ufw active — ensure inbound TCP 7236 is allowed (run: sudo ufw allow 7236/tcp)"
+            .into();
+    }
+
+    "OK (no active firewalld/ufw blocking TCP 7236)".into()
 }
 
 fn read_os_pretty() -> String {

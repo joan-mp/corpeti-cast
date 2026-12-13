@@ -8,7 +8,6 @@ members = [
     "crates/corpeti-sink",
     "crates/corpeti-daemon",
     "crates/corpeti-cli",
-    "crates/corpeti-gui",
 ]
 
 [workspace.package]
@@ -31,8 +30,6 @@ socket2 = { version = "0.5", features = ["all"] }
 libloading = "0.8"
 zbus = { version = "5.5", default-features = false, features = ["tokio"] }
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.31"
 chrono = { version = "0.4", features = ["serde"] }
 rand = "0.9"
 uuid = { version = "1.16", features = ["v4", "serde"] }

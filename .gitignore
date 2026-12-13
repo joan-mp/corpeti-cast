@@ -1,4 +1,7 @@
 /target
+.remember/
+__pycache__/
+*.pyc
 **/*.rs.bk
 *.log
 *.h264

@@ -74,6 +74,8 @@ pub struct SystemDiagnostics {
     pub nm_wifi_p2p_available: bool,
     pub wifi_p2p_interface: Option<String>,
     pub libgstreamer_loaded: bool,
+    #[serde(default)]
+    pub firewall_rtsp_status: String,
 }
 
 /// Response returned by `corpeti-castd`.

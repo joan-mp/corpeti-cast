@@ -4,6 +4,7 @@
 import ipaddress
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -343,21 +344,38 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.blank_row.set_visible(False)
         disp_group.add(self.blank_row)
 
-        disp_settings_row = Adw.ActionRow(
-            title="GNOME Display Settings",
-            subtitle="Arrange virtual monitor position and scaling",
-            activatable=True,
-        )
-        disp_settings_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-        disp_settings_row.connect(
-            "activated",
-            lambda _r: subprocess.Popen(
-                ["gnome-control-center", "display"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ),
-        )
-        disp_group.add(disp_settings_row)
+        if shutil.which("gnome-control-center"):
+            disp_settings_row = Adw.ActionRow(
+                title="GNOME Display Settings",
+                subtitle="Arrange virtual monitor position and scaling",
+                activatable=True,
+            )
+            disp_settings_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            disp_settings_row.connect(
+                "activated",
+                lambda _r: subprocess.Popen(
+                    ["gnome-control-center", "display"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ),
+            )
+            disp_group.add(disp_settings_row)
+        elif shutil.which("systemsettings"):
+            disp_settings_row = Adw.ActionRow(
+                title="KDE Display Settings",
+                subtitle="Arrange monitor position and scaling",
+                activatable=True,
+            )
+            disp_settings_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+            disp_settings_row.connect(
+                "activated",
+                lambda _r: subprocess.Popen(
+                    ["systemsettings", "kcm_kscreen"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ),
+            )
+            disp_group.add(disp_settings_row)
         box.append(disp_group)
 
         # 2. AUDIO GROUP
@@ -404,7 +422,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.bitrate_row.add_suffix(self.bitrate_scale)
         video_group.add(self.bitrate_row)
 
-        self.ip_entry_row = Adw.EntryRow(title="Direct IP (e.g. 192.168.0.210:7250)")
+        self.ip_entry_row = Adw.EntryRow(title="Direct IP (e.g. 192.168.1.50:7250)")
         ip_connect_btn = Gtk.Button(label="Connect")
         ip_connect_btn.add_css_class("suggested-action")
         ip_connect_btn.set_valign(Gtk.Align.CENTER)
@@ -548,13 +566,12 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
     # ── UI Rendering & State Updates ────────────────────────────────────────
 
     def _update_devices(self, devices: list[dict]) -> None:
-        self.devices = devices
-        ids = [d.get("id") for d in devices]
+        # Show only connectable Miracast displays by default (hide discovery-only protocols)
+        connectable = [d for d in devices if self._is_connectable(d)]
+        self.devices = connectable
+        ids = [d.get("id") for d in connectable]
         if self.selected_device_id not in ids:
-            connectable = [d for d in devices if self._is_connectable(d)]
-            self.selected_device_id = (
-                connectable[0]["id"] if connectable else (ids[0] if ids else None)
-            )
+            self.selected_device_id = ids[0] if ids else None
         self._render_devices()
         self._refresh_connect_button()
 
