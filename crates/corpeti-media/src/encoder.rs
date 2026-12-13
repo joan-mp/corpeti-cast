@@ -736,9 +736,9 @@ fn pipewire_source(
     let fps = cfg.fps.max(1);
     let fd_prop = fd.map(|f| format!("fd={f} ")).unwrap_or_default();
     let mut caps = if dmabuf {
-        "video/x-raw(memory:DMABuf)".to_owned()
+        "video/x-raw(memory:DMABuf),pixel-aspect-ratio=1/1".to_owned()
     } else {
-        "video/x-raw,format={BGRx,BGRA,RGBx,RGBA}".to_owned()
+        "video/x-raw,format={BGRx,BGRA,RGBx,RGBA},pixel-aspect-ratio=1/1".to_owned()
     };
     if is_virtual {
         // RecordVirtual needs size/max rate upstream. Its actual stream is
