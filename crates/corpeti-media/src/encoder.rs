@@ -227,15 +227,16 @@ impl VideoEncoderHandle {
                     prime_mutter_virtual_crtc(gst, *node_id, config, on_primed)?;
                 }
 
-                // Attempt 1: 100% Zero-Copy GPU DMA-BUF path (Extend & Mirror).
-                // Skipped for single-window capture (`is_window`): GNOME Mutter's DMA-BUF
-                // `maybe_blit_cursor_sprite()` double-scales cursor position and ignores
-                // `viewport_dst_size` on fractional HiDPI scales (e.g. 133%), whereas its
-                // MemFd `maybe_draw_cursor_sprite()` renders cursor size & position accurately.
+                // Attempt 1: 100% Zero-Copy GPU DMA-BUF path (Extend, Mirror, and Window).
+                // Note: Single-window capture must also use DMA-BUF because Mutter's MemFd
+                // `meta_window_actor_get_image()` renders at ceil(scale)=2x while
+                // `SPA_META_VideoCrop` uses unscaled buffer bounds (causing a 1.5x zoomed crop
+                // on fractional 133% scaling).
                 let mut launched: Option<(Arc<GstElement>, Arc<GstElement>, GstElement, String, Option<String>)> = None;
                 let mut dmabuf_fail_reason: Option<String> = None;
 
-                if kind.supports_dmabuf() && !*is_window {
+                if kind.supports_dmabuf() {
+                    let _ = is_window;
                     let src = pipewire_source(*node_id, *fd, *is_virtual, config, true);
                     let dmabuf_desc = build_encoder_tail(&src, kind, config, h264_profile, *is_virtual);
                     info!("Starting ZERO-COPY DMA-BUF video encoder [{}]: {}", kind.name(), dmabuf_desc);
