@@ -340,10 +340,10 @@ impl AndroidCastSession {
             neg.sink_rtp_addr,
             None,
             PacerConfig {
-                iframe_pacing_us: 14_000, // Smoothly spread 100-175 KB phone IDRs (~45-60 Mbps peak)
-                pframe_pacing_us: 6_000,  // Smoothly spread large P-frames
-                max_burst_mbps: 35,       // Avoid overflowing phone/router Wi-Fi TX queues
-                enable_qos_dscp: false,   // Standard WMM AC_BE prevents AP/driver AC_VI burst drops
+                iframe_pacing_us: 6_000, // Spread 40-100 KB phone IDRs cleanly (~60 Mbps cap)
+                pframe_pacing_us: 2_000, // Keep P-frames well under a single 16.6 ms frame slot
+                max_burst_mbps: 60,
+                enable_qos_dscp: true,   // WMM AC_VI prioritizes Miracast above on-device YouTube downloads!
                 sndbuf_bytes: 4 * 1024 * 1024,
             },
             metrics.clone(),

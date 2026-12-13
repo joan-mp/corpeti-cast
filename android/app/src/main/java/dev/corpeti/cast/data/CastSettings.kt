@@ -29,7 +29,7 @@ data class CastSettings(
     val latency: LatencyPreset = LatencyPreset.SMOOTH,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
     val audioCodec: AudioCodecOption = AudioCodecOption.AAC,
-    val bitrateMbps: Int = 10,
+    val bitrateMbps: Int = 8,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
@@ -38,7 +38,7 @@ class CastSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("corpeti_cast_prefs", Context.MODE_PRIVATE)
 
     companion object {
-        private const val PREFS_VERSION = 2
+        private const val PREFS_VERSION = 3
     }
 
     fun load(): CastSettings {
@@ -61,7 +61,7 @@ class CastSettingsStore(context: Context) {
                 ?: VideoCodecOption.H264,
             audioCodec = AudioCodecOption.entries.firstOrNull { it.name == audioCodecName }
                 ?: AudioCodecOption.AAC,
-            bitrateMbps = prefs.getInt("bitrate_mbps", 10).coerceIn(6, 30),
+            bitrateMbps = prefs.getInt("bitrate_mbps", 8).coerceIn(4, 30),
             includeAudio = prefs.getBoolean("include_audio", true),
             lastDirectAddress = lastAddr,
         )

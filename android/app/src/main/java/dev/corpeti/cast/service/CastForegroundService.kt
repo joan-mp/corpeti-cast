@@ -331,8 +331,11 @@ class CastForegroundService : Service() {
         bitrateBps: Int,
     ): Pair<MediaCodec, Surface> {
         val mime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val codec = MediaCodec.createEncoderByType(mime)
+        val caps = runCatching { codec.codecInfo.getCapabilitiesForType(mime) }.getOrNull()
+        val encCaps = caps?.encoderCapabilities
 
-        fun buildFormat(lowLatencyExtras: Boolean): MediaFormat {
+        fun buildFormat(tier: Int): MediaFormat {
             return MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
@@ -340,21 +343,40 @@ class CastForegroundService : Service() {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                // 5s GOP cuts unprovoked 100+ KB IDR Wi-Fi spikes by 2.5x (M13 still triggers instant IDRs on demand)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L) // 30 Hz smooth keepalive on static UI
-                if (lowLatencyExtras) {
-                    setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // Zero reorder delay
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                // Keepalive every 16.6 ms (60 Hz) keeps the CBR leaky bucket steady so motion
+                // after a static screen doesn't dump a 400+ KB frame spike!
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 16_666L)
+                // Strictly enforce CBR whenever the encoder advertises support (tiers 0 and 1).
+                if (tier <= 1) {
+                    val cbrMode = when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            encCaps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD) == true ->
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR_FD
+                        encCaps == null ||
+                            encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) ->
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                        else -> null
+                    }
+                    if (cbrMode != null) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, cbrMode)
+                    }
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    // Android 12+ QP floor prevents Pixel/Exynos encoders from dropping QP to ~10
+                    // on calm scenes and emitting 400-500 KB frames on sudden motion/cuts!
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 22)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 22)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, 42)
+                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, 44)
+                    }
+                }
+                if (tier == 0) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-                    // CBR avoids 3x VBR scene-cut spikes that saturate phone Wi-Fi TX queues
-                    setInteger(
-                        MediaFormat.KEY_BITRATE_MODE,
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                    )
                     if (!useHevc) {
                         setInteger(
                             MediaFormat.KEY_PROFILE,
@@ -369,14 +391,26 @@ class CastForegroundService : Service() {
             }
         }
 
-        val codec = MediaCodec.createEncoderByType(mime)
-        try {
-            codec.configure(buildFormat(lowLatencyExtras = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        } catch (e: Exception) {
-            Log.w(TAG, "Vendor codec rejected low-latency extras (${e.message}); falling back to baseline format")
-            codec.reset()
-            codec.configure(buildFormat(lowLatencyExtras = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        // Tiered configure: never throw away CBR + QP bounds just because a vendor dislikes
+        // KEY_LOW_LATENCY or explicit High/4.2 profile!
+        var configuredTier = -1
+        var lastErr: Exception? = null
+        for (tier in 0..2) {
+            try {
+                if (tier > 0) codec.reset()
+                codec.configure(buildFormat(tier), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                configuredTier = tier
+                break
+            } catch (e: Exception) {
+                Log.w(TAG, "Encoder ${codec.name} rejected tier $tier (${e.message})")
+                lastErr = e
+            }
         }
+        if (configuredTier < 0) {
+            codec.release()
+            throw lastErr ?: IllegalStateException("Failed to configure $mime encoder")
+        }
+        Log.i(TAG, "Configured ${codec.name} at tier=$configuredTier bitrate=${bitrateBps / 1_000_000}Mbps ${width}x${height}@${fps}Hz")
         val surface = codec.createInputSurface()
         codec.start()
         return codec to surface
