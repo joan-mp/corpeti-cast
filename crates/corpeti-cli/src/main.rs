@@ -144,6 +144,16 @@ enum Commands {
         #[arg(long, default_value = "low", value_parser = parse_sink_latency)]
         sink_latency: SinkLatencyMode,
     },
+    /// Switch display mode live mid-cast without disconnecting (extend | mirror | window)
+    Mode {
+        #[arg(value_enum)]
+        mode: ModeArg,
+        /// Physical monitor connector to mirror when switching to mirror (e.g. eDP-1)
+        #[arg(long)]
+        connector: Option<String>,
+        #[arg(long, value_enum, default_value_t = PositionArg::Right)]
+        position: PositionArg,
+    },
     /// Switch audio routing live mid-cast (tv | local | virtual)
     Audio {
         #[arg(value_enum)]
@@ -430,6 +440,32 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::Mode {
+            mode,
+            connector,
+            position,
+        } => {
+            let display_mode = match mode {
+                ModeArg::Extend => DisplayMode::Extend {
+                    position: match position {
+                        PositionArg::Right => MonitorPosition::Right,
+                        PositionArg::Left => MonitorPosition::Left,
+                        PositionArg::Above => MonitorPosition::Above,
+                        PositionArg::Below => MonitorPosition::Below,
+                    },
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    scale: 1.0,
+                },
+                ModeArg::Mirror => DisplayMode::Mirror { connector },
+                ModeArg::Window => DisplayMode::PresentWindow,
+            };
+            let resp = client
+                .request(&DaemonRequest::SetDisplayMode { mode: display_mode })
+                .await?;
+            println!("{:?}", resp);
         }
         Commands::Audio { mode } => {
             let resp = client

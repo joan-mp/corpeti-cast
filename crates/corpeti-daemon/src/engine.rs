@@ -512,7 +512,7 @@ async fn run_cast_session(
 
     // 5. Start Screen Capture / Native Virtual Monitor
     let mut display_handle: Option<DisplayCaptureHandle> = None;
-    let display_closed_notify: Arc<Notify>;
+    let mut display_closed_notify: Arc<Notify>;
     let video_source = if config.synthetic_source {
         display_closed_notify = Arc::new(Notify::new());
         VideoSourceKind::SyntheticTestPattern {
@@ -598,7 +598,9 @@ async fn run_cast_session(
 
     // 7. Spawn Zero-Allocation Mux + Smooth RTP Pacer Pump Thread IMMEDIATELY so first IDR is retained!
     let pump_stop = stop_flag.clone();
-    let v_rx = video_enc.frames_rx.clone();
+    let mut v_rx = video_enc.frames_rx.clone();
+    let (v_swap_tx, v_swap_rx) =
+        crossbeam_channel::bounded::<crossbeam_channel::Receiver<corpeti_media::EncodedVideoFrame>>(4);
     let a_rx = audio_router.frames_rx.clone();
     let neg_audio_codec = active_rtsp.negotiated.audio.codec;
     let video_is_hevc = config.video.codec == VideoCodec::Hevc;
@@ -668,6 +670,14 @@ async fn run_cast_session(
             };
 
             while !pump_stop.load(Ordering::Relaxed) {
+                // Accept seamless live display-mode hot-swap (Extend <-> Mirror <-> Window) with zero disconnect!
+                while let Ok(new_v_rx) = v_swap_rx.try_recv() {
+                    v_rx = new_v_rx;
+                    src_clock = SourceClockMapper::default();
+                    pump_await_idr.store(true, Ordering::Release);
+                    info!("[session={}] RTP pump swapped live video source -> awaiting clean IDR", session_id);
+                }
+
                 let is_paused = pump_paused.load(Ordering::Relaxed);
                 let is_blank = pump_blank.load(Ordering::Relaxed);
                 let is_freeze = pump_freeze.load(Ordering::Relaxed);
@@ -778,6 +788,13 @@ async fn run_cast_session(
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        // If a live display-mode swap is in flight, accept the new receiver instead of exiting!
+                        if let Ok(new_v_rx) = v_swap_rx.try_recv() {
+                            v_rx = new_v_rx;
+                            src_clock = SourceClockMapper::default();
+                            pump_await_idr.store(true, Ordering::Release);
+                            continue;
+                        }
                         debug!("[session={}] Video channel closed -> pump exiting", session_id);
                         break;
                     }
@@ -1027,13 +1044,123 @@ async fn run_cast_session(
                                 *engine.active_config.write() = Some(config.clone());
                             }
                         }
-                        LiveCommand::SetDisplayMode(new_mode) => {
+                        LiveCommand::SetDisplayMode(mut new_mode) => {
+                            // Keep already-negotiated WFD resolution/fps so the TV NEVER needs to renegotiate!
+                            if let DisplayMode::Extend {
+                                ref mut width,
+                                ref mut height,
+                                ref mut refresh_hz,
+                                ..
+                            } = new_mode
+                            {
+                                *width = neg_w;
+                                *height = neg_h;
+                                *refresh_hz = neg_fps;
+                            }
+                            if new_mode == config.display_mode {
+                                continue;
+                            }
+                            if config.synthetic_source {
+                                config.display_mode = new_mode;
+                                *engine.active_config.write() = Some(config.clone());
+                                continue;
+                            }
                             info!(
-                                "[session={}] Saved display mode {:?} for next connection (reconnect to switch active capture)",
-                                session_id, new_mode
+                                "[session={}] Live-switching display mode {:?} -> {:?} (zero disconnect!)",
+                                session_id, config.display_mode, new_mode
                             );
-                            config.display_mode = new_mode;
-                            *engine.active_config.write() = Some(config.clone());
+
+                            // Save laptop fractional scale before creating a new Extend virtual monitor
+                            let swap_prim_scale = if matches!(new_mode, DisplayMode::Extend { .. }) {
+                                DisplayManager::list_monitors()
+                                    .await
+                                    .ok()
+                                    .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.scale))
+                                    .or(saved_primary_scale)
+                            } else {
+                                saved_primary_scale
+                            };
+
+                            // Acquire new capture source FIRST (if user cancels Window picker or it fails,
+                            // the current live cast continues uninterrupted!)
+                            match DisplayManager::start_capture(&new_mode).await {
+                                Ok(new_dh) => {
+                                    let new_src = VideoSourceKind::PipeWire {
+                                        node_id: new_dh.source.pipewire_node_id,
+                                        fd: new_dh.source.raw_fd(),
+                                        is_virtual: new_dh.source.virtual_monitor_created,
+                                    };
+                                    let swap_layout_restore = match new_mode {
+                                        DisplayMode::Extend {
+                                            position, scale, ..
+                                        } => Some((position, scale, swap_prim_scale)),
+                                        _ => None,
+                                    };
+                                    let rt_h = tokio::runtime::Handle::current();
+                                    let mut swap_video_cfg = config.video.clone();
+                                    swap_video_cfg.bitrate_kbps = current_bitrate_kbps;
+                                    let neg_prof = active_rtsp.negotiated.video.profile;
+
+                                    let new_enc_res = tokio::task::spawn_blocking(move || {
+                                        VideoEncoderHandle::start_with_prime_hook(
+                                            new_src,
+                                            &swap_video_cfg,
+                                            neg_prof,
+                                            || {
+                                                if let Some((pos, tv_sc, p_sc)) = swap_layout_restore {
+                                                    let _ = rt_h.block_on(
+                                                        DisplayManager::position_virtual_monitor(
+                                                            pos, tv_sc, p_sc,
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| anyhow!("swap encoder task panicked: {}", e))
+                                    .and_then(|r| r);
+
+                                    match new_enc_res {
+                                        Ok(new_enc) => {
+                                            // Hot-swap into RTP pump BEFORE tearing down the old source!
+                                            await_idr_flag.store(true, Ordering::Release);
+                                            let _ = v_swap_tx.send(new_enc.frames_rx.clone());
+                                            new_enc.force_idr();
+
+                                            let mut old_enc = std::mem::replace(&mut video_enc, new_enc);
+                                            old_enc.stop();
+
+                                            display_closed_notify = new_dh.closed_notifier();
+                                            let old_dh = display_handle.replace(new_dh);
+                                            if let Some(mut odh) = old_dh {
+                                                odh.stop().await;
+                                            }
+
+                                            config.display_mode = new_mode;
+                                            *engine.active_config.write() = Some(config.clone());
+                                            info!(
+                                                "[session={}] Live display mode switch complete -> {:?}",
+                                                session_id, config.display_mode
+                                            );
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "[session={}] Failed to start encoder for live display switch ({:#}); keeping current stream",
+                                                session_id, e
+                                            );
+                                            let mut failed_dh = new_dh;
+                                            failed_dh.stop().await;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[session={}] Live display mode switch cancelled/failed ({:#}); keeping current stream",
+                                        session_id, e
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1043,6 +1170,7 @@ async fn run_cast_session(
 
     // 10. Bulletproof Cleanup (Audio restored, Virtual Monitor removed, RTSP/MICE/P2P closed!)
     stop_flag.store(true, Ordering::Relaxed);
+    drop(v_swap_tx);
     active_rtsp.request_teardown().await;
     video_enc.stop();
     audio_router.stop();

@@ -55,6 +55,28 @@ fn mode_to_u8(m: AudioRoutingMode) -> u8 {
     }
 }
 
+/// Removes any leftover `corpeti_cast_*` virtual sinks from a previous crashed/killed session
+/// so stale TV entries never linger in the system volume picker.
+pub fn cleanup_stale_virtual_sinks() {
+    let Ok(list) = run_pactl(&["list", "short", "modules"]) else {
+        return;
+    };
+    for line in list.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(mod_id) = parts.next() else {
+            continue;
+        };
+        let Some(mod_name) = parts.next() else {
+            continue;
+        };
+        if mod_name == "module-null-sink" && line.contains("sink_name=corpeti_cast_") {
+            if run_pactl(&["unload-module", mod_id]).is_ok() {
+                info!("Cleaned up stale PipeWire virtual sink module {}", mod_id);
+            }
+        }
+    }
+}
+
 impl AudioRouterHandle {
     pub fn start(
         tv_name: &str,
@@ -67,14 +89,28 @@ impl AudioRouterHandle {
         let mut previous_default_sink = None;
 
         if !synthetic {
+            // Remove any stale virtual sinks left behind by a crashed session first.
+            cleanup_stale_virtual_sinks();
+
             // Save current default sink before touching anything!
             previous_default_sink = run_pactl(&["get-default-sink"]).ok().map(|s| s.trim().to_string());
             debug!("Saved previous default audio sink: {:?}", previous_default_sink);
 
-            let safe_tv = tv_name.replace('\'', "").replace('"', "");
-            let sink_props = format!(
-                "sink_properties=\"device.description='Corpeti Cast ({})'\"",
+            let safe_tv = tv_name
+                .replace('\'', "")
+                .replace('"', "")
+                .trim()
+                .to_string();
+            let display_name = if safe_tv.is_empty() {
+                "Wireless Display".to_string()
+            } else {
                 safe_tv
+            };
+            // Expose the casted TV as a first-class audio output in the system volume picker
+            // (GNOME Quick Settings -> Sound Output / Settings -> Sound) with a display icon.
+            let sink_props = format!(
+                "sink_properties=\"device.description='{}' device.icon_name=video-display device.form_factor=tv\"",
+                display_name
             );
             match run_pactl(&[
                 "load-module",
@@ -86,7 +122,10 @@ impl AudioRouterHandle {
             ]) {
                 Ok(mod_id) => {
                     let mod_id = mod_id.trim().to_string();
-                    info!("Created PipeWire virtual sink '{}' (module {})", sink_id, mod_id);
+                    info!(
+                        "Created PipeWire virtual sink '{}' ('{}', module {})",
+                        sink_id, display_name, mod_id
+                    );
                     module_id = Some(mod_id);
                     if initial_mode == AudioRoutingMode::RouteToTv {
                         let _ = set_default_sink_and_move_streams(&sink_id);
@@ -130,13 +169,12 @@ impl AudioRouterHandle {
                 while !w_stop.load(Ordering::Relaxed) {
                     match asink.try_pull_sample(50_000_000) {
                         Some((data, raw_pts_ns)) => {
-                            let mode = w_mode.load(Ordering::Relaxed);
-                            if mode == 1 {
-                                // KeepLocal: discard monitor audio without breaking pipeline!
-                                lpcm_accum.clear();
-                                lpcm_chunk_pts = None;
-                                continue;
-                            }
+                            // Always capture the virtual sink's monitor so the OS system volume
+                            // picker (Speakers vs. Casted TV) is the single source of truth:
+                            // when the user picks native speakers in the system menu, PipeWire
+                            // naturally feeds silence here and immediately resumes TV audio the
+                            // moment they switch back to the TV output.
+                            let _ = w_mode.load(Ordering::Relaxed);
 
                             let pts_90k = if raw_pts_ns != GST_CLOCK_TIME_NONE {
                                 let base = *base_pts_ns.get_or_insert(raw_pts_ns);
@@ -245,8 +283,20 @@ impl AudioRouterHandle {
         }
         if !self.synthetic {
             if let Some(prev) = self.previous_default_sink.take() {
-                let _ = set_default_sink_and_move_streams(&prev);
-                info!("Restored previous default audio sink '{}'", prev);
+                // Respect any output switch the user made in the system volume picker during
+                // the cast: only restore the previous sink if the TV sink is still active.
+                let current_default = run_pactl(&["get-default-sink"])
+                    .ok()
+                    .map(|s| s.trim().to_string());
+                if current_default.as_deref() == Some(self.sink_name.as_str()) {
+                    let _ = set_default_sink_and_move_streams(&prev);
+                    info!("Restored previous default audio sink '{}'", prev);
+                } else {
+                    info!(
+                        "Keeping user-selected system audio sink {:?} on cast stop",
+                        current_default
+                    );
+                }
             }
             if let Some(mod_id) = self.module_id.take() {
                 let _ = run_pactl(&["unload-module", &mod_id]);

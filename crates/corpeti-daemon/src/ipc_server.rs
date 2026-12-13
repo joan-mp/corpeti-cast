@@ -3,7 +3,7 @@
 use crate::engine::{CastEngine, LiveCommand};
 use anyhow::{Context, Result};
 use corpeti_core::{default_ipc_socket_path, DaemonRequest, DaemonResponse};
-use corpeti_media::{collect_diagnostics, DisplayManager};
+use corpeti_media::{cleanup_stale_virtual_sinks, collect_diagnostics, DisplayManager};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,13 +21,33 @@ pub async fn run_daemon(socket_path: Option<PathBuf>) -> Result<()> {
         .with_context(|| format!("bind daemon IPC socket at {}", sock_path.display()))?;
     info!("corpeti-castd listening on {}", sock_path.display());
 
+    cleanup_stale_virtual_sinks();
+
     let engine = CastEngine::new();
 
     // Handle SIGINT / SIGTERM cleanly so active virtual monitors & PipeWire audio sinks ALWAYS restore!
     let sig_engine = engine.clone();
     let sig_path = sock_path.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         info!("corpeti-castd received shutdown signal -> cleaning up active cast...");
         sig_engine.stop_cast().await;
         let _ = std::fs::remove_file(&sig_path);

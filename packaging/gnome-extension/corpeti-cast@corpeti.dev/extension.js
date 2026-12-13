@@ -54,20 +54,11 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         this.menu.addMenuItem(this._devicesSection);
         this._renderDevices([]);
 
-        // 2. Display mode: Extend / Mirror / Window
+        // 2. Display mode: Extend / Mirror / Window (live-switches mid-cast with zero disconnect!)
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this._extendItem = this.menu.addAction('Extend', () => {
-            this._castMode = 'extend';
-            this._syncModeMarks();
-        });
-        this._mirrorItem = this.menu.addAction('Mirror', () => {
-            this._castMode = 'mirror';
-            this._syncModeMarks();
-        });
-        this._windowItem = this.menu.addAction('Window', () => {
-            this._castMode = 'window';
-            this._syncModeMarks();
-        });
+        this._extendItem = this.menu.addAction('Extend', () => this._selectMode('extend'));
+        this._mirrorItem = this.menu.addAction('Mirror', () => this._selectMode('mirror'));
+        this._windowItem = this.menu.addAction('Window', () => this._selectMode('window'));
         this._syncModeMarks();
 
         // 3. Settings (opens full Corpeti Cast GUI) + conditional Disconnect when active
@@ -126,6 +117,15 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         }
     }
 
+    _selectMode(mode) {
+        const changed = this._castMode !== mode;
+        this._castMode = mode;
+        this._syncModeMarks();
+        if (this.checked && changed) {
+            runAsync([CLI_BIN, 'mode', mode]).then(() => this._syncStatus());
+        }
+    }
+
     _syncModeMarks() {
         this._extendItem.setOrnament(
             this._castMode === 'extend' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
@@ -143,6 +143,14 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         try {
             const parsed = JSON.parse(out.trim());
             const st = parsed?.state;
+            const dm = parsed?.config?.display_mode?.type;
+            if (dm === 'extend' || dm === 'mirror') {
+                this._castMode = dm;
+                this._syncModeMarks();
+            } else if (dm === 'present_window') {
+                this._castMode = 'window';
+                this._syncModeMarks();
+            }
             if (st && (st.state === 'streaming' || st.state === 'paused')) {
                 this._setConnectedState(true, st.device_name || 'Connected');
             } else if (st && (st.state === 'connecting_transport' || st.state === 'negotiating_rtsp')) {

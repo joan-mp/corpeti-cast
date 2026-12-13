@@ -121,6 +121,7 @@ struct CorpetiApp {
     engine: Arc<CastEngine>,
     daemon_online: Arc<std::sync::atomic::AtomicBool>,
     daemon_state: Arc<parking_lot::RwLock<Option<SessionState>>>,
+    daemon_config: Arc<parking_lot::RwLock<Option<CastSessionConfig>>>,
     daemon_telemetry: Arc<parking_lot::RwLock<Option<TelemetrySnapshot>>>,
     daemon_devices: Arc<parking_lot::RwLock<Option<Vec<CastDevice>>>>,
     daemon_error: Arc<parking_lot::RwLock<Option<String>>>,
@@ -129,6 +130,7 @@ struct CorpetiApp {
 
     page: Page,
     selected_device_id: Option<String>,
+    last_synced_daemon_mode: Option<GuiDisplayMode>,
 
     gui_display_mode: GuiDisplayMode,
     position: MonitorPosition,
@@ -156,6 +158,7 @@ impl CorpetiApp {
         let engine = CastEngine::new();
         let daemon_online = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let daemon_state = Arc::new(parking_lot::RwLock::new(None));
+        let daemon_config = Arc::new(parking_lot::RwLock::new(None));
         let daemon_telemetry = Arc::new(parking_lot::RwLock::new(None));
         let daemon_devices = Arc::new(parking_lot::RwLock::new(None));
         let daemon_error = Arc::new(parking_lot::RwLock::new(None));
@@ -190,6 +193,7 @@ impl CorpetiApp {
         let dm_poll = daemon.clone();
         let dm_on_poll = daemon_online.clone();
         let st_poll = daemon_state.clone();
+        let cfg_poll = daemon_config.clone();
         let tel_poll = daemon_telemetry.clone();
         let dev_poll = daemon_devices.clone();
         rt.spawn(async move {
@@ -198,10 +202,13 @@ impl CorpetiApp {
                 tick.tick().await;
                 match dm_poll.request(&DaemonRequest::GetStatus).await {
                     Ok(DaemonResponse::Status {
-                        state, telemetry, ..
+                        state,
+                        config,
+                        telemetry,
                     }) => {
                         dm_on_poll.store(true, std::sync::atomic::Ordering::Release);
                         *st_poll.write() = Some(state);
+                        *cfg_poll.write() = config;
                         *tel_poll.write() = telemetry;
                         if dev_poll.read().is_none() {
                             if let Ok(DaemonResponse::Devices { devices }) =
@@ -216,6 +223,7 @@ impl CorpetiApp {
                     _ => {
                         dm_on_poll.store(false, std::sync::atomic::Ordering::Release);
                         *st_poll.write() = None;
+                        *cfg_poll.write() = None;
                         *tel_poll.write() = None;
                     }
                 }
@@ -228,6 +236,7 @@ impl CorpetiApp {
             engine,
             daemon_online,
             daemon_state,
+            daemon_config,
             daemon_telemetry,
             daemon_devices,
             daemon_error,
@@ -235,6 +244,7 @@ impl CorpetiApp {
             diagnostics,
             page: Page::Devices,
             selected_device_id: None,
+            last_synced_daemon_mode: None,
             gui_display_mode: GuiDisplayMode::Extend,
             position: MonitorPosition::Right,
             width: 1920,
@@ -255,16 +265,8 @@ impl CorpetiApp {
         }
     }
 
-    fn build_session_config(&self) -> CastSessionConfig {
-        let mut video = VideoEncodeConfig::from_preset(self.preset);
-        video.codec = self.video_codec;
-        video.width = self.width;
-        video.height = self.height;
-        video.fps = self.fps;
-        video.bitrate_kbps = self.bitrate_kbps;
-        video.cpb_size_kbits = (self.bitrate_kbps / 12).clamp(600, 1200);
-
-        let display_mode = match self.gui_display_mode {
+    fn build_display_mode(&self) -> DisplayMode {
+        match self.gui_display_mode {
             GuiDisplayMode::Extend => DisplayMode::Extend {
                 position: self.position,
                 width: self.width,
@@ -276,10 +278,20 @@ impl CorpetiApp {
                 connector: self.selected_mirror_connector.clone(),
             },
             GuiDisplayMode::PresentWindow => DisplayMode::PresentWindow,
-        };
+        }
+    }
+
+    fn build_session_config(&self) -> CastSessionConfig {
+        let mut video = VideoEncodeConfig::from_preset(self.preset);
+        video.codec = self.video_codec;
+        video.width = self.width;
+        video.height = self.height;
+        video.fps = self.fps;
+        video.bitrate_kbps = self.bitrate_kbps;
+        video.cpb_size_kbits = (self.bitrate_kbps / 12).clamp(600, 1200);
 
         CastSessionConfig {
-            display_mode,
+            display_mode: self.build_display_mode(),
             audio_mode: self.audio_mode,
             audio_codec: self.audio_codec,
             video,
@@ -371,15 +383,32 @@ impl CorpetiApp {
         });
     }
 
-    fn apply_live_audio(&self, mode: AudioRoutingMode) {
+    fn select_display_mode(&mut self, mode: GuiDisplayMode, is_streaming: bool) {
+        if self.gui_display_mode == mode {
+            return;
+        }
+        self.gui_display_mode = mode;
+        if is_streaming {
+            self.apply_live_display_mode();
+        }
+    }
+
+    fn apply_live_display_mode(&self) {
+        let mode = self.build_display_mode();
         let dm = self.daemon.clone();
         let eng = self.engine.clone();
+        let err_slot = self.daemon_error.clone();
         let use_daemon = self.daemon_online.load(std::sync::atomic::Ordering::Acquire);
+        *err_slot.write() = None;
         self.rt.spawn(async move {
             if use_daemon {
-                let _ = dm.request(&DaemonRequest::SetAudioMode { mode }).await;
-            } else {
-                let _ = eng.send_live_command(LiveCommand::SetAudioMode(mode)).await;
+                if let Ok(DaemonResponse::Error { message }) =
+                    dm.request(&DaemonRequest::SetDisplayMode { mode }).await
+                {
+                    *err_slot.write() = Some(message);
+                }
+            } else if let Err(e) = eng.send_live_command(LiveCommand::SetDisplayMode(mode)).await {
+                *err_slot.write() = Some(format!("{:#}", e));
             }
         });
     }
@@ -447,6 +476,26 @@ impl eframe::App for CorpetiApp {
             .read()
             .clone()
             .or_else(|| self.engine.latest_telemetry.read().clone());
+        let active_cfg = self
+            .daemon_config
+            .read()
+            .clone()
+            .or_else(|| self.engine.active_config.read().clone());
+
+        // Keep GUI display-mode selector synced when switched externally (Quick Settings / CLI)
+        if let Some(ref cfg) = active_cfg {
+            let daemon_mode = match cfg.display_mode {
+                DisplayMode::Extend { .. } => GuiDisplayMode::Extend,
+                DisplayMode::Mirror { .. } => GuiDisplayMode::Mirror,
+                DisplayMode::PresentWindow => GuiDisplayMode::PresentWindow,
+            };
+            if self.last_synced_daemon_mode != Some(daemon_mode) {
+                self.gui_display_mode = daemon_mode;
+                self.last_synced_daemon_mode = Some(daemon_mode);
+            }
+        } else {
+            self.last_synced_daemon_mode = None;
+        }
 
         if self.selected_device_id.is_none() {
             if let Some(first) = devices.first() {
@@ -577,23 +626,6 @@ impl CorpetiApp {
                                     .color(ADW_TEXT_DIM),
                             );
                         });
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.audio_mode == AudioRoutingMode::RouteToTv, "TV Audio")
-                            .clicked()
-                        {
-                            self.audio_mode = AudioRoutingMode::RouteToTv;
-                            self.apply_live_audio(AudioRoutingMode::RouteToTv);
-                        }
-                        if ui
-                            .selectable_label(self.audio_mode == AudioRoutingMode::KeepLocal, "Local Audio")
-                            .clicked()
-                        {
-                            self.audio_mode = AudioRoutingMode::KeepLocal;
-                            self.apply_live_audio(AudioRoutingMode::KeepLocal);
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -755,7 +787,47 @@ impl CorpetiApp {
                 });
             });
 
-        ui.add_space(16.0);
+        ui.add_space(12.0);
+
+        // Display Mode selector right on the Main Screen (also live-switches without disconnecting!)
+        let mode_title = if is_streaming {
+            "Display Mode (switches live)"
+        } else {
+            "Display Mode"
+        };
+        ui.label(RichText::new(mode_title).size(13.0).strong().color(ADW_TEXT_DIM));
+        ui.add_space(4.0);
+        adw_card(ui, |ui| {
+            ui.columns(3, |cols| {
+                for (idx, (mode, label)) in [
+                    (GuiDisplayMode::Extend, "Extend"),
+                    (GuiDisplayMode::Mirror, "Mirror"),
+                    (GuiDisplayMode::PresentWindow, "Window"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let selected = self.gui_display_mode == mode;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .size(13.0)
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { ADW_TEXT_PRIMARY }),
+                    )
+                    .fill(if selected {
+                        ADW_ACCENT_BLUE
+                    } else {
+                        Color32::from_rgb(60, 60, 60)
+                    })
+                    .min_size(Vec2::new(cols[idx].available_width(), 32.0));
+                    if cols[idx].add(btn).clicked() {
+                        self.select_display_mode(mode, is_streaming);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(14.0);
 
         let selected_device = self
             .selected_device_id
@@ -800,19 +872,20 @@ impl CorpetiApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             // 1. DISPLAY GROUP
-            let disp_title = if is_streaming {
-                "Display (applies on next connection)"
-            } else {
-                "Display"
-            };
-            adw_group_title(ui, disp_title);
+            adw_group_title(ui, "Display");
             adw_card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Mode");
+                    ui.label(if is_streaming { "Mode (live)" } else { "Mode" });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.selectable_value(&mut self.gui_display_mode, GuiDisplayMode::PresentWindow, "Window");
-                        ui.selectable_value(&mut self.gui_display_mode, GuiDisplayMode::Mirror, "Mirror");
-                        ui.selectable_value(&mut self.gui_display_mode, GuiDisplayMode::Extend, "Extend");
+                        for (mode, lbl) in [
+                            (GuiDisplayMode::PresentWindow, "Window"),
+                            (GuiDisplayMode::Mirror, "Mirror"),
+                            (GuiDisplayMode::Extend, "Extend"),
+                        ] {
+                            if ui.selectable_label(self.gui_display_mode == mode, lbl).clicked() {
+                                self.select_display_mode(mode, is_streaming);
+                            }
+                        }
                     });
                 });
                 ui.separator();
@@ -831,11 +904,17 @@ impl CorpetiApp {
                             ui.label("Source:");
                             if ui.selectable_label(self.selected_mirror_connector.is_none(), "Primary").clicked() {
                                 self.selected_mirror_connector = None;
+                                if is_streaming {
+                                    self.apply_live_display_mode();
+                                }
                             }
                             for m in mons {
                                 let act = self.selected_mirror_connector.as_deref() == Some(&m.connector);
                                 if ui.selectable_label(act, &m.connector).clicked() {
                                     self.selected_mirror_connector = Some(m.connector);
+                                    if is_streaming {
+                                        self.apply_live_display_mode();
+                                    }
                                 }
                             }
                         });
@@ -850,7 +929,11 @@ impl CorpetiApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("Resolution");
+                    ui.label(if is_streaming {
+                        "Resolution (next cast)"
+                    } else {
+                        "Resolution"
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .selectable_label(self.width == 1280 && self.fps == 60, "720p60")
@@ -905,23 +988,11 @@ impl CorpetiApp {
             // 2. AUDIO GROUP
             adw_group_title(ui, "Audio");
             adw_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Output");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        for (mode, lbl) in [
-                            (AudioRoutingMode::AppOnlyVirtualSink, "Per-App"),
-                            (AudioRoutingMode::KeepLocal, "Local"),
-                            (AudioRoutingMode::RouteToTv, "TV"),
-                        ] {
-                            if ui.selectable_label(self.audio_mode == mode, lbl).clicked() {
-                                self.audio_mode = mode;
-                                if is_streaming {
-                                    self.apply_live_audio(mode);
-                                }
-                            }
-                        }
-                    });
-                });
+                ui.label(
+                    RichText::new("Select native speakers or your casted display directly from the system volume picker.")
+                        .size(12.0)
+                        .color(ADW_TEXT_DIM),
+                );
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label("Codec");
