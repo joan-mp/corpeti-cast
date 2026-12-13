@@ -1,5 +1,5 @@
-// Corpeti Cast — Native GNOME Shell 45–52 Quick Settings Menu (Apple AirPlay Control Center style)
-// Lists discovered Miracast TVs directly in the GNOME Quick Settings menu for 1-click Extend/Mirror/Audio/Disconnect!
+// Corpeti Cast — Minimal GNOME Shell 45–52 Quick Settings Menu (Apple AirPlay Control Center style)
+// Clean menu: Device list · Extend / Mirror / Window · Settings (default 1080p60).
 
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
@@ -47,60 +47,45 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
 
         this._indicatorIcon = indicatorIcon;
         this._castMode = 'extend';
-        this._resPreset = '1080p60'; // '1080p60' | '720p60' | '1080p30'
         this.menu.setHeader('video-display-symbolic', 'Screen Cast', 'Corpeti Cast');
 
-        // Dynamic section populated with discovered Miracast displays
+        // 1. Discovered Miracast displays
         this._devicesSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._devicesSection);
         this._renderDevices([]);
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Mode'));
-        this._extendItem = this.menu.addAction('Extend Display', () => {
-            this._castMode = 'extend';
-            this._syncMarks();
-        });
-        this._mirrorItem = this.menu.addAction('Mirror Display', () => {
-            this._castMode = 'mirror';
-            this._syncMarks();
-        });
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Quality'));
-        this._res1080p60Item = this.menu.addAction('1080p 60 fps (Best)', () => {
-            this._resPreset = '1080p60';
-            this._syncMarks();
-        });
-        this._res720Item = this.menu.addAction('720p 60 fps (Ultra-Fast)', () => {
-            this._resPreset = '720p60';
-            this._syncMarks();
-        });
-        this._res1080Item = this.menu.addAction('1080p 30 fps (Compat)', () => {
-            this._resPreset = '1080p30';
-            this._syncMarks();
-        });
-        this._syncMarks();
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Audio'));
-        this.menu.addAction('Route Audio to TV', () => runAsync([CLI_BIN, 'audio', 'tv']));
-        this.menu.addAction('Keep Local Speakers', () => runAsync([CLI_BIN, 'audio', 'local']));
-
+        // 2. Display mode: Extend / Mirror / Window
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        this.menu.addAction('Refresh Displays', () => this._scanDevices());
-        this.menu.addAction('Open Corpeti Cast...', () => {
+        this._extendItem = this.menu.addAction('Extend', () => {
+            this._castMode = 'extend';
+            this._syncModeMarks();
+        });
+        this._mirrorItem = this.menu.addAction('Mirror', () => {
+            this._castMode = 'mirror';
+            this._syncModeMarks();
+        });
+        this._windowItem = this.menu.addAction('Window', () => {
+            this._castMode = 'window';
+            this._syncModeMarks();
+        });
+        this._syncModeMarks();
+
+        // 3. Settings (opens full Corpeti Cast GUI) + conditional Disconnect when active
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._disconnectItem = this.menu.addAction('Disconnect', () => {
+            runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
+        });
+        this._disconnectItem.visible = false;
+
+        this.menu.addAction('Settings...', () => {
             try {
                 Gio.Subprocess.new([GUI_BIN], Gio.SubprocessFlags.NONE);
             } catch (_e) {
                 GLib.spawn_command_line_async('corpeti-cast-gui');
             }
         });
-        this.menu.addAction('Display Settings...', () => {
-            GLib.spawn_command_line_async('gnome-control-center display');
-        });
-        this._disconnectItem = this.menu.addAction('Disconnect', () => {
-            runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
-        });
 
-        // Sync real daemon status & auto-scan whenever the menu opens
+        // Auto-sync status & scan whenever the menu opens
         this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (isOpen) {
                 this._syncStatus();
@@ -108,7 +93,7 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
             }
         });
 
-        // Clicking the pill toggles off if active, or opens the display picker
+        // Clicking the pill stops an active cast, or opens the picker when idle
         this.connect('clicked', () => {
             if (this.checked) {
                 runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
@@ -117,7 +102,6 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
             }
         });
 
-        // Initial status sync + lightweight 5-second background sync so active casts from GUI/CLI show up
         this._syncStatus();
         this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
             this._syncStatus();
@@ -136,26 +120,21 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
     _setConnectedState(active, subtitle) {
         this.checked = active;
         this.subtitle = subtitle;
+        this._disconnectItem.visible = active;
         if (this._indicatorIcon) {
             this._indicatorIcon.visible = active;
         }
     }
 
-    _syncMarks() {
+    _syncModeMarks() {
         this._extendItem.setOrnament(
             this._castMode === 'extend' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
         );
         this._mirrorItem.setOrnament(
             this._castMode === 'mirror' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
         );
-        this._res1080p60Item.setOrnament(
-            this._resPreset === '1080p60' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
-        );
-        this._res720Item.setOrnament(
-            this._resPreset === '720p60' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
-        );
-        this._res1080Item.setOrnament(
-            this._resPreset === '1080p30' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
+        this._windowItem.setOrnament(
+            this._castMode === 'window' ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE
         );
     }
 
@@ -178,7 +157,7 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
 
     async _scanDevices() {
         this._devicesSection.removeAll();
-        const scanningItem = new PopupMenu.PopupMenuItem('Searching for displays...', {reactive: false});
+        const scanningItem = new PopupMenu.PopupMenuItem('Searching...', {reactive: false});
         this._devicesSection.addMenuItem(scanningItem);
 
         const out = await runAsync([CLI_BIN, 'scan', '--duration', '3', '--json']);
@@ -188,7 +167,6 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         } catch (_e) {
             devices = [];
         }
-        // Only show connectable Miracast displays in Quick Settings
         const connectable = (devices || []).filter(
             (d) => d.protocol === 'miracast_mice' || d.protocol === 'miracast_p2p' || d.protocol === 'direct_wfd'
         );
@@ -198,26 +176,21 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
     _renderDevices(devices) {
         this._devicesSection.removeAll();
         if (!devices || devices.length === 0) {
-            const empty = new PopupMenu.PopupMenuItem('No displays found (click Refresh)', {reactive: false});
+            const empty = new PopupMenu.PopupMenuItem('No displays found', {reactive: false});
             this._devicesSection.addMenuItem(empty);
             return;
         }
         for (const dev of devices) {
             const label = dev.name || dev.id;
             const target = dev.ip ? `${dev.ip}:${dev.port}` : dev.id;
-            const [w, h, fps] = this._resPreset === '1080p30'
-                ? ['1920', '1080', '30']
-                : this._resPreset === '720p60'
-                    ? ['1280', '720', '60']
-                    : ['1920', '1080', '60'];
             this._devicesSection.addAction(label, () => {
-                this._setConnectedState(true, `Connecting to ${label}...`);
+                this._setConnectedState(true, `Connecting...`);
                 runAsync([
                     CLI_BIN, 'cast', target,
                     '--mode', this._castMode,
-                    '--width', w,
-                    '--height', h,
-                    '--fps', fps,
+                    '--width', '1920',
+                    '--height', '1080',
+                    '--fps', '60',
                     '--audio', 'tv',
                 ]).then(() => this._syncStatus());
             });
