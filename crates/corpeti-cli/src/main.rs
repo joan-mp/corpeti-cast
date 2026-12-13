@@ -140,6 +140,9 @@ enum Commands {
         /// but frames that arrive after their PTS may be dropped by the TV.
         #[arg(long, default_value_t = corpeti_core::DEFAULT_PLAYOUT_DELAY_MS)]
         playout_ms: u32,
+        /// Stretch non-16:9 screens/windows to fill the TV instead of adding black bars
+        #[arg(long)]
+        stretch: bool,
         /// MS-WFDPE latency mode to request from MS-MICE sinks: low | normal | high | off
         #[arg(long, default_value = "low", value_parser = parse_sink_latency)]
         sink_latency: SinkLatencyMode,
@@ -320,6 +323,7 @@ async fn main() -> Result<()> {
             synthetic,
             standalone,
             playout_ms,
+            stretch,
             sink_latency,
         } => {
             let preset_val = match preset {
@@ -343,6 +347,7 @@ async fn main() -> Result<()> {
             if no_abr {
                 video.adaptive_bitrate = false;
             }
+            video.preserve_aspect_ratio = !stretch;
 
             let display_mode = match mode {
                 ModeArg::Extend => DisplayMode::Extend {

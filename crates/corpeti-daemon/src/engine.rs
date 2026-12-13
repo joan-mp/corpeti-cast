@@ -533,6 +533,7 @@ async fn run_cast_session(
             node_id: dh.source.pipewire_node_id,
             fd: dh.source.raw_fd(),
             is_virtual: dh.source.virtual_monitor_created,
+            is_window: matches!(config.display_mode, DisplayMode::PresentWindow),
         };
         display_handle = Some(dh);
         src
@@ -1094,6 +1095,7 @@ async fn run_cast_session(
                                         node_id: new_dh.source.pipewire_node_id,
                                         fd: new_dh.source.raw_fd(),
                                         is_virtual: new_dh.source.virtual_monitor_created,
+                                        is_window: matches!(new_mode, DisplayMode::PresentWindow),
                                     };
                                     let swap_layout_restore = match new_mode {
                                         DisplayMode::Extend {

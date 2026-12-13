@@ -166,6 +166,10 @@ impl fmt::Display for VideoCodec {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Complete encoding parameters for the hardware pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoEncodeConfig {
@@ -193,6 +197,9 @@ pub struct VideoEncodeConfig {
     pub enable_qos_dscp: bool,
     /// Optional forced encoder override (e.g., "vah264enc", "x264enc", "openh264enc").
     pub encoder_override: Option<String>,
+    /// Keep source aspect ratio with black letterbox/pillarbox bars instead of stretching (default: true).
+    #[serde(default = "default_true")]
+    pub preserve_aspect_ratio: bool,
 }
 
 impl VideoEncodeConfig {
@@ -217,6 +224,7 @@ impl VideoEncodeConfig {
             pframe_pacing_us: 800,   // Spread P-frame packets over 0.8 ms
             enable_qos_dscp: true,
             encoder_override: None,
+            preserve_aspect_ratio: true,
         }
     }
 }

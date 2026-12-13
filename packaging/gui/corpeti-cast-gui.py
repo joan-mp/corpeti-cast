@@ -137,6 +137,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.display_mode = "extend"  # extend | mirror | present_window
         self.resolution_idx = 0  # 1080p60
         self.mirror_connector: str | None = None
+        self.preserve_aspect_ratio = True
         self.audio_codec_idx = 0  # lpcm48k
         self.video_codec_idx = 0  # h264
         self.bitrate_kbps = 18000
@@ -314,6 +315,17 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.mirror_src_row.set_selected(0)
         self.mirror_src_row.connect("notify::selected", self._on_mirror_source_changed)
         disp_group.add(self.mirror_src_row)
+
+        self.aspect_row = Adw.SwitchRow(
+            title="Keep Aspect Ratio",
+            subtitle="Use black bars instead of stretching non-16:9 screens or windows",
+        )
+        self.aspect_row.set_active(self.preserve_aspect_ratio)
+        self.aspect_row.connect(
+            "notify::active",
+            lambda r, _p: setattr(self, "preserve_aspect_ratio", r.get_active()),
+        )
+        disp_group.add(self.aspect_row)
 
         self.freeze_row = Adw.SwitchRow(
             title="Freeze Screen",
@@ -833,6 +845,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
                 "pframe_pacing_us": 800,
                 "enable_qos_dscp": True,
                 "encoder_override": None,
+                "preserve_aspect_ratio": self.preserve_aspect_ratio,
             },
             "prefer_5ghz_p2p": True,
             "wps_pin": self.wps_pin if self.wps_pin else None,

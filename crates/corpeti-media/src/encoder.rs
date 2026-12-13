@@ -125,6 +125,10 @@ pub enum VideoSourceKind {
         /// True when capturing a resizable Mutter virtual monitor (sets exact WxH + max-framerate caps);
         /// false when capturing a fixed physical monitor or window (lets `vapostproc` scale on GPU).
         is_virtual: bool,
+        /// True when capturing a single window via XDG Portal (`PresentWindow`).
+        /// Avoids Mutter's DMA-BUF `maybe_blit_cursor_sprite` double-scaling bug on fractional HiDPI
+        /// by using Mutter's MemFd `maybe_draw_cursor_sprite` path + `add-borders=true` aspect preservation.
+        is_window: bool,
     },
     /// Deterministic high-contrast test pattern (for benchmarks & headless verification).
     SyntheticTestPattern {
@@ -212,6 +216,7 @@ impl VideoEncoderHandle {
                 node_id,
                 fd,
                 is_virtual,
+                is_window,
             } => {
                 // Readiness-checked Mutter `RecordVirtual` prime-and-reconnect (ZERO blind sleeps!):
                 // On GNOME Mutter, the first PipeWire connection to a brand-new `RecordVirtual` node
@@ -222,11 +227,15 @@ impl VideoEncoderHandle {
                     prime_mutter_virtual_crtc(gst, *node_id, config, on_primed)?;
                 }
 
-                // Attempt 1: 100% Zero-Copy GPU DMA-BUF path
+                // Attempt 1: 100% Zero-Copy GPU DMA-BUF path (Extend & Mirror).
+                // Skipped for single-window capture (`is_window`): GNOME Mutter's DMA-BUF
+                // `maybe_blit_cursor_sprite()` double-scales cursor position and ignores
+                // `viewport_dst_size` on fractional HiDPI scales (e.g. 133%), whereas its
+                // MemFd `maybe_draw_cursor_sprite()` renders cursor size & position accurately.
                 let mut launched: Option<(Arc<GstElement>, Arc<GstElement>, GstElement, String, Option<String>)> = None;
                 let mut dmabuf_fail_reason: Option<String> = None;
 
-                if kind.supports_dmabuf() {
+                if kind.supports_dmabuf() && !*is_window {
                     let src = pipewire_source(*node_id, *fd, *is_virtual, config, true);
                     let dmabuf_desc = build_encoder_tail(&src, kind, config, h264_profile);
                     info!("Starting ZERO-COPY DMA-BUF video encoder [{}]: {}", kind.name(), dmabuf_desc);
@@ -245,12 +254,21 @@ impl VideoEncoderHandle {
                     }
                 }
 
-                // Attempt 2: Single fallback to SysMem BGRx upload ONLY if source is still valid
+                // Attempt 2: MemFd / SysMem -> GPU VA-API upload (direct path for single-window
+                // accurate cursor rendering, or fallback if DMA-BUF negotiation fails).
                 match launched {
                     Some(ok) => ok,
                     None => {
                         let fallback_desc = build_pipeline_string(&source, kind, config, h264_profile);
-                        info!("Starting SysMem fallback video encoder [{}]: {}", kind.name(), fallback_desc);
+                        if *is_window {
+                            info!(
+                                "Starting single-window MemFd->GPU video encoder [{}] (accurate HiDPI cursor + aspect-preserving borders): {}",
+                                kind.name(),
+                                fallback_desc
+                            );
+                        } else {
+                            info!("Starting SysMem fallback video encoder [{}]: {}", kind.name(), fallback_desc);
+                        }
                         let (pipe, venc, vsink, caps) = start_and_verify_pipewire_pipeline(
                             gst,
                             &fallback_desc,
@@ -259,7 +277,7 @@ impl VideoEncoderHandle {
                         .with_context(|| {
                             format!(
                                 "Both DMA-BUF ({}) and SysMem fallback failed",
-                                dmabuf_fail_reason.as_deref().unwrap_or("not attempted")
+                                dmabuf_fail_reason.as_deref().unwrap_or("skipped for single-window cursor accuracy")
                             )
                         })?;
                         info!("Negotiated PipeWire SysMem caps: {}", caps);
@@ -758,6 +776,7 @@ fn build_pipeline_string(
             node_id,
             fd,
             is_virtual,
+            ..
         } => pipewire_source(*node_id, *fd, *is_virtual, cfg, false),
         VideoSourceKind::SyntheticTestPattern {
             num_buffers,
@@ -793,6 +812,12 @@ fn build_encoder_tail(
     let kbps = cfg.bitrate_kbps;
     let cpb = compute_cpb_kbits(kbps);
     let gop = cfg.gop_frames.min(fps).max(fps.min(30));
+    let add_borders = if cfg.preserve_aspect_ratio {
+        "true"
+    } else {
+        "false"
+    };
+    let vpp_borders = format!(" add-borders={add_borders}");
 
     let enc_part = match kind {
         EncoderKind::VaApiModern => {
@@ -807,7 +832,7 @@ fn build_encoder_tail(
                 "cabac=true dct8x8=true"
             };
             format!(
-                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
+                "vapostproc{vpp_borders} ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
                  queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 ! \
                  vah264enc name=venc bitrate={kbps} cpb-size={cpb} rate-control=vbr target-percentage=75 b-frames=0 ref-frames=1 \
                  aud=true {dct_cabac} mbbrc=enabled key-int-max={gop} min-qp=14 max-qp=36 target-usage=7 cc-insert=false ! \
@@ -816,7 +841,7 @@ fn build_encoder_tail(
         }
         EncoderKind::VaApiHevc => {
             format!(
-                "vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
+                "vapostproc{vpp_borders} ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
                  queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 ! \
                  vah265enc name=venc bitrate={kbps} cpb-size={cpb} rate-control=cbr b-frames=0 ref-frames=1 \
                  aud=true key-int-max={gop} target-usage=1 ! \
@@ -825,21 +850,26 @@ fn build_encoder_tail(
         }
         EncoderKind::Nvenc => {
             format!(
-                "videoconvert ! videoscale ! video/x-raw,format=NV12,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=NV12,width={w},height={h} ! \
                  nvh264enc name=venc bitrate={kbps} rc-mode=cbr zerolatency=true gop-size={gop} bframes=0 aud=true ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
         }
         EncoderKind::VaApiLegacy => {
+            let scale_mode = if cfg.preserve_aspect_ratio {
+                " force-aspect-ratio=true"
+            } else {
+                " force-aspect-ratio=false"
+            };
             format!(
-                "vaapipostproc width={w} height={h} format=nv12 ! \
+                "vaapipostproc width={w} height={h} format=nv12{scale_mode} ! \
                  vaapih264enc name=venc bitrate={kbps} rate-control=cbr max-bframes=0 refs=1 aud=true keyframe-period={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
         }
         EncoderKind::X264ZeroLatency => {
             format!(
-                "videoconvert ! videoscale ! video/x-raw,format=I420,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h} ! \
                  x264enc name=venc tune=zerolatency speed-preset=ultrafast sliced-threads=true \
                  bitrate={kbps} vbv-buf-capacity=100 bframes=0 ref=1 aud=true key-int-max={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
@@ -848,7 +878,7 @@ fn build_encoder_tail(
         EncoderKind::OpenH264 => {
             let bps = kbps.saturating_mul(1000);
             format!(
-                "videoconvert ! videoscale ! video/x-raw,format=I420,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h} ! \
                  openh264enc name=venc bitrate={bps} complexity=low rate-control=bitrate gop-size={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
