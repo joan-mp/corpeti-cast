@@ -34,6 +34,11 @@ pub struct PacerConfig {
     /// Target peak burst rate in Mbps (bytes/µs = mbps/8). Defaults to 120 Mbps for desktop NICs;
     /// mobile Wi-Fi uses ~35–45 Mbps to avoid overflowing phone/router TX queues on large IDRs.
     pub max_burst_mbps: u32,
+    /// Number of RTP packets to send back-to-back per burst before pacing sleep.
+    /// `1` paces every packet smoothly (ideal for desktop NICs); `8` on mobile Wi-Fi lets
+    /// 802.11ax/be chips pack packets into a single hardware Block-Ack A-MPDU train, cutting
+    /// wireless TX drops dramatically.
+    pub batch_packets: usize,
     /// Enable DSCP AF41 / WMM Video QoS marking.
     pub enable_qos_dscp: bool,
     /// Socket send buffer size in bytes.
@@ -46,6 +51,7 @@ impl Default for PacerConfig {
             iframe_pacing_us: 3_500,
             pframe_pacing_us: 800,
             max_burst_mbps: 120,
+            batch_packets: 1,
             enable_qos_dscp: true,
             sndbuf_bytes: 4 * 1024 * 1024,
         }
@@ -256,16 +262,17 @@ impl RtpPacerSender {
         };
 
         let start = Instant::now();
-        let interval_ns = if pacing_window_us > 0 && num_pkts > 1 {
+        let batch = self.config.batch_packets.max(1);
+        let interval_ns = if pacing_window_us > 0 && num_pkts > batch {
             (pacing_window_us * 1_000) / (num_pkts as u64 - 1)
         } else {
             0
         };
 
         for (idx, chunk) in ts_bytes.chunks(chunk_bytes).enumerate() {
-            if interval_ns > 0 && idx > 0 {
-                // Allow pending audio packets to interleave frequently during large video frames
-                if idx % 2 == 0 {
+            if interval_ns > 0 && idx > 0 && idx % batch == 0 {
+                // Allow pending audio packets to interleave cleanly during large video frames
+                if batch > 1 || idx % 2 == 0 {
                     interleave(self)?;
                 }
                 let target = start + Duration::from_nanos(interval_ns * idx as u64);
@@ -430,6 +437,7 @@ mod tests {
                 iframe_pacing_us: 1_000,
                 pframe_pacing_us: 200,
                 max_burst_mbps: 120,
+                batch_packets: 1,
                 enable_qos_dscp: true,
                 sndbuf_bytes: 1024 * 1024,
             },
@@ -476,6 +484,7 @@ mod tests {
                 iframe_pacing_us: 3_500,
                 pframe_pacing_us: 800,
                 max_burst_mbps: 120,
+                batch_packets: 1,
                 enable_qos_dscp: false,
                 sndbuf_bytes: 1024 * 1024,
             },

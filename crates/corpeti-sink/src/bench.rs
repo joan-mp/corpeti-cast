@@ -222,6 +222,7 @@ async fn run_end_to_end_live_cast(
             iframe_pacing_us: cfg.iframe_pacing_us,
             pframe_pacing_us: cfg.pframe_pacing_us,
             max_burst_mbps: 120,
+            batch_packets: 1,
             enable_qos_dscp: cfg.enable_qos_dscp,
             sndbuf_bytes: 4 * 1024 * 1024,
         },

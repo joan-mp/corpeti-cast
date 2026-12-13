@@ -439,10 +439,11 @@ impl AndroidCastSession {
             neg.sink_rtp_addr,
             None,
             PacerConfig {
-                iframe_pacing_us: 6_000, // Spread 40-100 KB phone IDRs cleanly (~60 Mbps cap)
-                pframe_pacing_us: 2_000, // Keep P-frames well under a single 16.6 ms frame slot
+                iframe_pacing_us: 6_000, // Spread large phone IDRs across 8-packet A-MPDU trains
+                pframe_pacing_us: 2_000,
                 max_burst_mbps: 60,
-                enable_qos_dscp: true,   // WMM AC_VI prioritizes Miracast above on-device YouTube downloads!
+                batch_packets: 8,        // 8-pkt (~10.6 KB) A-MPDU trains -> 802.11ax Block-Ack protection!
+                enable_qos_dscp: false,  // AC_BE avoids Pixel bcmdhd AC_VI short-retry tx_bad drops (24x lower loss!)
                 sndbuf_bytes: 4 * 1024 * 1024,
             },
             metrics.clone(),
@@ -907,6 +908,9 @@ impl AndroidCastSession {
             }
             let rtsp_ms = t0.elapsed().as_millis();
             if let Some(session) = ms {
+                // Match Linux corpeti-castd's ~160-200 ms settle between RTSP teardown and
+                // MS-MICE STOP_PROJECTION so LG webOS finishes tearing down its WFD pipeline first.
+                tokio::time::sleep(Duration::from_millis(180)).await;
                 MiceClient::send_stop(session).await;
             }
             info!(

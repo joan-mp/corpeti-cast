@@ -836,14 +836,11 @@ class CastForegroundService : Service() {
     }
 
     private fun acquireRadioLocks() {
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            wifiLock = wm.createWifiLock(mode, "CorpetiCast:LowLatencyWifi").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }
+        // NOTE: Do NOT acquire WifiManager.WIFI_MODE_FULL_LOW_LATENCY!
+        // Silicon link-layer telemetry on Pixel 10 Pro (Broadcom bcmdhd) proved that
+        // WIFI_MODE_FULL_LOW_LATENCY slashes hardware TX retries and causes 1-21 packets/sec
+        // permanent `tx_bad` drops even at -43 dBm, triggering TV M13 resets and video artifacts.
+        // Keeping only PARTIAL_WAKE_LOCK preserves full 802.11ax Block-Ack hardware reliability.
         runCatching {
             val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CorpetiCast:StreamingWake").apply {
