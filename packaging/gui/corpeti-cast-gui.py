@@ -60,6 +60,11 @@ CUSTOM_CSS = """
     min-height: 42px;
     font-weight: 700;
 }
+headerbar windowcontrols.start image.icon {
+    -gtk-icon-size: 24px;
+    min-width: 24px;
+    min-height: 24px;
+}
 """
 
 
