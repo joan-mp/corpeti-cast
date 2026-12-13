@@ -47,6 +47,8 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
 
         this._indicatorIcon = indicatorIcon;
         this._castMode = 'extend';
+        this._isActive = false;
+        this._hasDevices = false;
         this.menu.setHeader('video-display-symbolic', 'Screen Cast', 'Corpeti Cast');
 
         // 1. Discovered Miracast displays
@@ -76,17 +78,19 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
             }
         });
 
-        // Auto-sync status & scan whenever the menu opens
+        // Auto-sync status whenever the menu opens; only scan when idle or empty so switching modes mid-cast is instant
         this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (isOpen) {
                 this._syncStatus();
-                this._scanDevices();
+                if (!this._isActive || !this._hasDevices) {
+                    this._scanDevices();
+                }
             }
         });
 
         // Clicking the pill stops an active cast, or opens the picker when idle
         this.connect('clicked', () => {
-            if (this.checked) {
+            if (this._isActive) {
                 runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
             } else {
                 this.menu.open();
@@ -109,6 +113,7 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
     }
 
     _setConnectedState(active, subtitle) {
+        this._isActive = active;
         this.checked = active;
         this.subtitle = subtitle;
         this._disconnectItem.visible = active;
@@ -118,12 +123,12 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
     }
 
     _selectMode(mode) {
-        const changed = this._castMode !== mode;
         this._castMode = mode;
         this._syncModeMarks();
-        if (this.checked && changed) {
-            runAsync([CLI_BIN, 'mode', mode]).then(() => this._syncStatus());
-        }
+        // Always send the live mode switch to corpeti-castd (never gate on stale local
+        // checked/mode flags): if a cast is active it switches immediately with zero
+        // disconnect; if idle the daemon simply ignores it and the choice applies on connect.
+        runAsync([CLI_BIN, 'mode', mode]).then(() => this._syncStatus());
     }
 
     _syncModeMarks() {
@@ -143,13 +148,23 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         try {
             const parsed = JSON.parse(out.trim());
             const st = parsed?.state;
-            const dm = parsed?.config?.display_mode?.type;
-            if (dm === 'extend' || dm === 'mirror') {
-                this._castMode = dm;
-                this._syncModeMarks();
-            } else if (dm === 'present_window') {
-                this._castMode = 'window';
-                this._syncModeMarks();
+            const isActive = Boolean(
+                st && (
+                    st.state === 'streaming' ||
+                    st.state === 'paused' ||
+                    st.state === 'connecting_transport' ||
+                    st.state === 'negotiating_rtsp'
+                )
+            );
+            if (isActive) {
+                const dm = parsed?.config?.display_mode?.type;
+                if (dm === 'extend' || dm === 'mirror') {
+                    this._castMode = dm;
+                    this._syncModeMarks();
+                } else if (dm === 'present_window') {
+                    this._castMode = 'window';
+                    this._syncModeMarks();
+                }
             }
             if (st && (st.state === 'streaming' || st.state === 'paused')) {
                 this._setConnectedState(true, st.device_name || 'Connected');
@@ -183,6 +198,7 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
 
     _renderDevices(devices) {
         this._devicesSection.removeAll();
+        this._hasDevices = Boolean(devices && devices.length > 0);
         if (!devices || devices.length === 0) {
             const empty = new PopupMenu.PopupMenuItem('No displays found', {reactive: false});
             this._devicesSection.addMenuItem(empty);

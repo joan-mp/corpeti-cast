@@ -487,8 +487,8 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.telemetry = resp.get("telemetry")
         self.active_config = resp.get("config")
 
-        # Sync display mode if changed from GNOME Quick Settings or CLI
-        if isinstance(self.active_config, dict):
+        # Sync display mode ONLY while a session is active (so idle clicks aren't reset by last session's config)
+        if (self._is_streaming() or self._is_connecting()) and isinstance(self.active_config, dict):
             dm = self.active_config.get("display_mode") or {}
             dm_type = dm.get("type")
             if dm_type in ("extend", "mirror", "present_window"):
