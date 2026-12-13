@@ -24,10 +24,13 @@ pub const CMD_SESSION_REQUEST: u8 = 0x04;
 pub const CMD_PIN_CHALLENGE: u8 = 0x05;
 pub const CMD_PIN_RESPONSE: u8 = 0x06;
 
+// Official Microsoft [MS-MICE] §2.2.7 Miracast TLV Type IDs.
+// Note: 0x01 is NOT a valid TLV type; RTSP Port is 0x02 and Source ID is 0x03!
 pub const TLV_FRIENDLY_NAME: u8 = 0x00;
-pub const TLV_RTSP_PORT: u8 = 0x01;
-pub const TLV_SOURCE_ID: u8 = 0x02;
-pub const TLV_SECURITY_TOKEN: u8 = 0x03;
+pub const TLV_RTSP_PORT: u8 = 0x02;
+pub const TLV_SOURCE_ID: u8 = 0x03;
+pub const TLV_SECURITY_TOKEN: u8 = 0x04;
+pub const TLV_SECURITY_OPTIONS: u8 = 0x05;
 
 /// Decoded MS-MICE TLV message frame.
 #[derive(Debug, Clone)]
@@ -56,11 +59,20 @@ impl MiceFrame {
         }
     }
 
-    pub fn stop_projection(source_id: [u8; 16]) -> Self {
+    /// Builds a `[MS-MICE]` §2.2.2 `STOP_PROJECTION` frame containing both
+    /// `Friendly Name TLV (0x00)` and `Source ID TLV (0x03)` matching `SOURCE_READY`.
+    pub fn stop_projection(friendly_name: &str, source_id: [u8; 16]) -> Self {
+        let mut utf16_bytes = Vec::with_capacity(friendly_name.len() * 2);
+        for unit in friendly_name.encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
         Self {
             version: MICE_VERSION,
             command: CMD_STOP_PROJECTION,
-            tlvs: vec![(TLV_SOURCE_ID, source_id.to_vec())],
+            tlvs: vec![
+                (TLV_FRIENDLY_NAME, utf16_bytes),
+                (TLV_SOURCE_ID, source_id.to_vec()),
+            ],
         }
     }
 
@@ -134,10 +146,11 @@ impl MiceFrame {
     }
 }
 
-/// Active MS-MICE TCP session keeping the original `source_id` so `STOP_PROJECTION`
-/// matches the session's `SOURCE_READY` per `[MS-MICE]` §2.2.3.2.
+/// Active MS-MICE TCP session keeping the original `friendly_name` and `source_id` so
+/// `STOP_PROJECTION` matches `SOURCE_READY` per `[MS-MICE]` §2.2.2.
 pub struct MiceSession {
     pub stream: TcpStream,
+    pub friendly_name: String,
     pub source_id: [u8; 16],
 }
 
@@ -163,16 +176,27 @@ impl MiceClient {
         stream.write_all(&frame.encode()).await.context("write MICE SOURCE_READY")?;
         stream.flush().await?;
         info!(
-            "Sent MS-MICE SOURCE_READY to {} (RTSP port {})",
-            sink_mice_addr, our_rtsp_port
+            "Sent MS-MICE SOURCE_READY to {} (name='{}' RTSP port {})",
+            sink_mice_addr, friendly_name, our_rtsp_port
         );
-        Ok(MiceSession { stream, source_id })
+        Ok(MiceSession {
+            stream,
+            friendly_name: friendly_name.to_string(),
+            source_id,
+        })
     }
 
     pub async fn send_stop(mut session: MiceSession) {
-        let frame = MiceFrame::stop_projection(session.source_id);
+        let frame = MiceFrame::stop_projection(&session.friendly_name, session.source_id);
         let _ = session.stream.write_all(&frame.encode()).await;
         let _ = session.stream.flush().await;
+        info!(
+            "Sent MS-MICE STOP_PROJECTION (name='{}')",
+            session.friendly_name
+        );
+        // Drain any unread bytes briefly before FIN so the kernel never sends TCP RST.
+        let mut drain = [0u8; 256];
+        let _ = tokio::time::timeout(Duration::from_millis(50), session.stream.read(&mut drain)).await;
         let _ = session.stream.shutdown().await;
     }
 }
@@ -434,10 +458,25 @@ mod tests {
             .await
             .unwrap();
 
-        let (ip, port, name, _srv_stream) = accept.await.unwrap();
+        let (ip, port, name, mut srv_stream) = accept.await.unwrap();
         assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(port, 7236);
         assert_eq!(name, "Corpeti Fedora");
+        let expected_id = client_stream.source_id;
         MiceClient::send_stop(client_stream).await;
+
+        // Verify STOP_PROJECTION carries official [MS-MICE] §2.2.2 TLVs:
+        // Friendly Name (0x00) + Source ID (0x03, matching 16-byte source_id).
+        let stop_frame = MiceFrame::read_from(&mut srv_stream).await.unwrap();
+        assert_eq!(stop_frame.command, CMD_STOP_PROJECTION);
+        assert_eq!(stop_frame.friendly_name().as_deref(), Some("Corpeti Fedora"));
+        let sid = stop_frame
+            .tlvs
+            .iter()
+            .find(|(t, _)| *t == TLV_SOURCE_ID)
+            .map(|(_, v)| v.as_slice());
+        assert_eq!(TLV_RTSP_PORT, 0x02);
+        assert_eq!(TLV_SOURCE_ID, 0x03);
+        assert_eq!(sid, Some(expected_id.as_slice()));
     }
 }

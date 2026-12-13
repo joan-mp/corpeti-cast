@@ -39,6 +39,89 @@ pub const EVENT_IDR_REQUESTED: i32 = 1;
 pub const EVENT_PAUSED: i32 = 2;
 pub const EVENT_RESUMED: i32 = 3;
 pub const EVENT_TEARDOWN: i32 = 4;
+pub const EVENT_LOCAL_IDR_REQUESTED: i32 = 5;
+
+#[cfg(target_os = "android")]
+mod android_log {
+    use std::ffi::CString;
+    use std::fmt::Write as _;
+    use std::os::raw::{c_char, c_int};
+    use std::sync::Once;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    unsafe extern "C" {
+        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    struct MsgVisitor(String);
+    impl Visit for MsgVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            if field.name() == "message" {
+                let _ = write!(self.0, "{:?}", value);
+            } else {
+                let _ = write!(self.0, "{}={:?}", field.name(), value);
+            }
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            if field.name() == "message" {
+                self.0.push_str(value);
+            } else {
+                let _ = write!(self.0, "{}={}", field.name(), value);
+            }
+        }
+    }
+
+    struct AndroidLogSubscriber;
+    impl Subscriber for AndroidLogSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::INFO
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let meta = event.metadata();
+            let prio: c_int = match *meta.level() {
+                Level::ERROR => 6,
+                Level::WARN => 5,
+                Level::INFO => 4,
+                Level::DEBUG => 3,
+                Level::TRACE => 2,
+            };
+            let mut vis = MsgVisitor(String::with_capacity(128));
+            event.record(&mut vis);
+            let line = format!("[{}] {}", meta.target(), vis.0);
+            if let (Ok(tag), Ok(text)) = (CString::new("CorpetiRust"), CString::new(line)) {
+                unsafe {
+                    __android_log_write(prio, tag.as_ptr(), text.as_ptr());
+                }
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    static INIT: Once = Once::new();
+    pub fn init() {
+        INIT.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(AndroidLogSubscriber);
+        });
+    }
+}
+
+fn ensure_logging() {
+    #[cfg(target_os = "android")]
+    android_log::init();
+}
 
 const MIN_PTS_LEAD_90K: u64 = 450; // 5 ms safety lead above PCR
 const MIN_AUDIO_PLAYOUT_90K: u64 = 7_200; // 80 ms cushion absorbs Android AudioFlinger + Wi-Fi bursts
@@ -97,7 +180,9 @@ fn max_lag_below_target(offset: u64, cap: u64) -> u64 {
 
 impl SourceClockMapper {
     fn map_video_pts(&mut self, pts_us: u64, pcr: u64, offset: u64) -> u64 {
-        const MAX_SKEW: u64 = 1_800; // 20 ms at 90 kHz
+        // 50 ms skew window preserves exact 16.67 ms CFR timestamps from EglSurfacePacer even when
+        // MediaCodec takes 20-35 ms on a complex IDR keyframe (prevents spurious re-anchor bursts).
+        const MAX_SKEW: u64 = 4_500; // 50 ms at 90 kHz
         let target = pcr + offset;
         let valid = pts_us > 0;
         let candidate = match (self.anchor, self.last_src_us) {
@@ -116,8 +201,8 @@ impl SourceClockMapper {
             }
         };
         self.last_src_us = valid.then_some(pts_us);
-        // Never emit 0.01 ms micro-bursts when SurfaceFlinger/MediaCodec repeats a timestamp.
-        let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 180));
+        // Never emit sub-8ms micro-bursts (<= 120 Hz) even across a forced clock re-anchor.
+        let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 750));
         self.last_pts = Some(pts);
         pts
     }
@@ -184,6 +269,7 @@ struct DiscoveredMiceDevice {
 /// Live Android Miracast session managed in Rust.
 pub struct AndroidCastSession {
     pub negotiated: NegotiatedInfo,
+    video_hevc: bool,
     video_tx: Sender<VideoPacket>,
     video_rx_for_drop: Receiver<VideoPacket>,
     audio_tx: Sender<AudioPacket>,
@@ -191,9 +277,11 @@ pub struct AndroidCastSession {
     lpcm_accum: Mutex<Vec<u8>>,
     codec_config: Mutex<Vec<u8>>,
     stop_flag: Arc<AtomicBool>,
+    teardown_done: AtomicBool,
     paused_flag: Arc<AtomicBool>,
     ended_flag: Arc<AtomicBool>,
     idr_pending: Arc<AtomicBool>,
+    local_idr_pending: Arc<AtomicBool>,
     await_idr_flag: Arc<AtomicBool>,
     event_state: Arc<AtomicU32>,
     error_slot: Arc<Mutex<Option<String>>>,
@@ -220,16 +308,19 @@ impl AndroidCastSession {
         audio_enabled: bool,
         prefer_aac: bool,
     ) -> Result<Self> {
+        ensure_logging();
         let ip: IpAddr = target_ip
             .trim()
             .parse()
             .with_context(|| format!("invalid target IP '{}'", target_ip))?;
         let mice_addr = SocketAddr::new(ip, mice_port);
 
-        let mut cfg = CastSessionConfig::default();
-        cfg.playout_delay_ms = playout_delay_ms;
-        cfg.sink_latency_mode =
-            SinkLatencyMode::parse(sink_latency_mode).unwrap_or(SinkLatencyMode::Low);
+        let cfg = CastSessionConfig {
+            playout_delay_ms,
+            sink_latency_mode: SinkLatencyMode::parse(sink_latency_mode)
+                .unwrap_or(SinkLatencyMode::Low),
+            ..CastSessionConfig::default()
+        };
         let playout_offset_90k = cfg.playout_offset_90k();
 
         let metrics = AtomicPipelineMetrics::new_shared(bitrate_kbps);
@@ -260,9 +351,9 @@ impl AndroidCastSession {
             let rtsp_port = rtsp_server.local_addr().port();
             rtsp_server.set_sink_latency_mode(cfg.sink_latency_mode.wfd_value());
 
-            // Retry briefly on ECONNREFUSED (os error 111): LG/Samsung TVs often close port 7250
-            // for 1-4 seconds while tearing down a previous Screen Share session before reopening it.
-            let backoffs_ms = [500u64, 800, 1000, 1200];
+            // Retry on ECONNREFUSED (os error 111): LG/Samsung TVs often close port 7250
+            // for 1-5 seconds while tearing down a previous Screen Share session before reopening it.
+            let backoffs_ms = [350u64, 550, 800, 1000, 1200, 1500];
             let mut last_err: Option<anyhow::Error> = None;
             let mut connected_stream = None;
             for attempt in 0..=backoffs_ms.len() {
@@ -318,6 +409,14 @@ impl AndroidCastSession {
             Ok::<_, anyhow::Error>((stream, active))
         })?;
 
+        // WFD-R1 negotiates H.264 (`wfd_video_formats`), so match Linux `corpeti-daemon`:
+        // never emit HEVC TS packets onto a WFD-R1 H.264 session.
+        let video_hevc = if video_hevc {
+            warn!("TV negotiated WFD-R1 H.264; forcing H.264 instead of HEVC");
+            false
+        } else {
+            false
+        };
         let neg = active_rtsp.negotiated.clone();
         let negotiated = NegotiatedInfo {
             width: neg.video.width,
@@ -358,6 +457,7 @@ impl AndroidCastSession {
         let paused_flag = Arc::new(AtomicBool::new(false));
         let ended_flag = Arc::new(AtomicBool::new(false));
         let idr_pending = Arc::new(AtomicBool::new(false));
+        let local_idr_pending = Arc::new(AtomicBool::new(false));
         let await_idr_flag = Arc::new(AtomicBool::new(true));
         let event_state = Arc::new(AtomicU32::new(EVENT_NONE as u32));
         let error_slot = Arc::new(Mutex::new(None));
@@ -432,10 +532,12 @@ impl AndroidCastSession {
         let pump_err = error_slot.clone();
         let pump_metrics = metrics.clone();
 
+        let neg_fps = neg.video.fps;
         let pump_thread = std::thread::Builder::new()
             .name("corpeti-android-pump".into())
             .spawn(move || {
                 let mut muxer = MpegTsMuxer::new_with_video_codec(video_hevc, neg_audio);
+                muxer.set_target_fps(neg_fps);
                 let mut ts_buf = Vec::with_capacity(256 * 1024);
                 let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
                 let mut pcr_ts_buf = Vec::with_capacity(1024);
@@ -443,6 +545,7 @@ impl AndroidCastSession {
                 let session_epoch = Instant::now();
                 let mut src_clock = SourceClockMapper::default();
                 let mut audio_pts_cursor: Option<u64> = None;
+                let mut first_video_sent = false;
 
                 let now_90k = || -> u64 {
                     (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
@@ -473,10 +576,10 @@ impl AndroidCastSession {
                             pump_metrics.audio_pts_drops.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        if let Some(expected) = prev_cursor {
-                            if apts != expected {
-                                pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
-                            }
+                        if let Some(expected) = prev_cursor
+                            && apts != expected
+                        {
+                            pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
                         }
                         audio_ts_buf.clear();
                         let payload = match aframe.codec {
@@ -498,17 +601,19 @@ impl AndroidCastSession {
                         &mut rtp_sender,
                         &mut audio_ts_buf,
                         &mut audio_pts_cursor,
-                        is_paused,
+                        is_paused || !first_video_sent,
                     ) {
                         warn!("Android RTP audio send error: {:#}", e);
                         *pump_err.lock() = Some(format!("RTP audio send error: {:#}", e));
                         break;
                     }
 
-                    let pcr_hb = now_90k();
-                    pcr_ts_buf.clear();
-                    if muxer.emit_pcr_heartbeat(pcr_hb, &mut pcr_ts_buf) {
-                        if let Err(e) = rtp_sender.send_ts_immediate(&pcr_ts_buf, pcr_hb as u32) {
+                    if first_video_sent {
+                        let pcr_hb = now_90k();
+                        pcr_ts_buf.clear();
+                        if muxer.emit_pcr_heartbeat(pcr_hb, &mut pcr_ts_buf)
+                            && let Err(e) = rtp_sender.send_ts_immediate(&pcr_ts_buf, pcr_hb as u32)
+                        {
                             warn!("Android RTP PCR send error: {:#}", e);
                             *pump_err.lock() = Some(format!("RTP PCR send error: {:#}", e));
                             break;
@@ -550,6 +655,7 @@ impl AndroidCastSession {
                             }
 
                             pump_metrics.record_video_frame(vframe.data.len(), 0, info.is_idr);
+                            first_video_sent = true;
 
                             if let Err(e) = rtp_sender.send_ts_burst_interleaved(
                                 &ts_buf,
@@ -586,6 +692,7 @@ impl AndroidCastSession {
 
         Ok(Self {
             negotiated,
+            video_hevc,
             video_tx,
             video_rx_for_drop,
             audio_tx,
@@ -593,9 +700,11 @@ impl AndroidCastSession {
             lpcm_accum: Mutex::new(Vec::with_capacity(4096)),
             codec_config: Mutex::new(Vec::new()),
             stop_flag,
+            teardown_done: AtomicBool::new(false),
             paused_flag,
             ended_flag,
             idr_pending,
+            local_idr_pending,
             await_idr_flag,
             event_state,
             error_slot,
@@ -629,8 +738,15 @@ impl AndroidCastSession {
         }
 
         let payload = if is_keyframe {
+            let nals = corpeti_mux::h264::parse_annex_b(bytes);
+            let already_has_sps = if self.video_hevc {
+                nals.iter()
+                    .any(|n| !n.data.is_empty() && ((n.data[0] >> 1) & 0x3F) == 33)
+            } else {
+                nals.iter().any(|n| n.nal_type == corpeti_mux::h264::NAL_SPS)
+            };
             let cfg = self.codec_config.lock();
-            if !cfg.is_empty() {
+            if !already_has_sps && !cfg.is_empty() {
                 let mut combined = Vec::with_capacity(cfg.len() + bytes.len());
                 combined.extend_from_slice(&cfg);
                 combined.extend_from_slice(bytes);
@@ -655,7 +771,7 @@ impl AndroidCastSession {
                 let _ = self.video_rx_for_drop.try_recv();
                 if !p.is_keyframe {
                     self.await_idr_flag.store(true, Ordering::Release);
-                    self.idr_pending.store(true, Ordering::Release);
+                    self.local_idr_pending.store(true, Ordering::Release);
                 }
                 let _ = self.video_tx.try_send(p);
                 true
@@ -739,6 +855,9 @@ impl AndroidCastSession {
         if self.idr_pending.swap(false, Ordering::AcqRel) {
             return EVENT_IDR_REQUESTED;
         }
+        if self.local_idr_pending.swap(false, Ordering::AcqRel) {
+            return EVENT_LOCAL_IDR_REQUESTED;
+        }
         self.event_state
             .swap(EVENT_NONE as u32, Ordering::AcqRel) as i32
     }
@@ -763,26 +882,39 @@ impl AndroidCastSession {
     }
 
     pub fn stop(&self) {
+        if self.teardown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let t0 = Instant::now();
         self.stop_flag.store(true, Ordering::Release);
         // Stop the RTP pump thread FIRST so zero stray UDP packets arrive after teardown.
         if let Some(handle) = self.pump_thread.lock().take() {
             let _ = handle.join();
         }
+        let pump_ms = t0.elapsed().as_millis();
         let td = self.rtsp_teardown_tx.lock().take();
         let ms = self.mice_stream.lock().take();
         runtime().block_on(async {
-            // Match Linux `corpeti-castd`'s proven-clean LG webOS teardown order:
-            // send MS-MICE STOP_PROJECTION + FIN FIRST while the session is still alive,
-            // then immediately send RTSP M5 TEARDOWN -> M8 200 OK.
-            if let Some(session) = ms {
-                MiceClient::send_stop(session).await;
-            }
+            // Match Linux `corpeti-daemon/src/engine.rs`'s proven-clean LG webOS teardown order:
+            // 1. Complete RTSP M5 `wfd_trigger_method: TEARDOWN` -> TV M8 `TEARDOWN` -> `200 OK` FIRST.
+            // 2. THEN send MS-MICE `STOP_PROJECTION` (matching `source_id`) + TCP FIN.
+            // Reversing this order races LG webOS's Screen Share daemon against RTSP teardown.
             if let Some(tx) = td {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 if tx.send(done_tx).is_ok() {
                     let _ = tokio::time::timeout(Duration::from_millis(1600), done_rx).await;
                 }
             }
+            let rtsp_ms = t0.elapsed().as_millis();
+            if let Some(session) = ms {
+                MiceClient::send_stop(session).await;
+            }
+            info!(
+                "Android teardown complete: pump_join={}ms rtsp_m5_m8={}ms total_with_mice={}ms",
+                pump_ms,
+                rtsp_ms,
+                t0.elapsed().as_millis()
+            );
         });
     }
 }
@@ -1068,6 +1200,33 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeGe
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeTeardownNetwork(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    session.stop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeDestroySession(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let boxed = unsafe { Box::from_raw(handle as *mut AndroidCastSession) };
+    boxed.stop();
+    drop(boxed);
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeStopSession(
     _env: JNIEnv,
     _class: JClass,
@@ -1087,6 +1246,7 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeSc
     _class: JClass,
     timeout_ms: jint,
 ) -> jstring {
+    ensure_logging();
     let dur = Duration::from_millis(timeout_ms.clamp(1000, 10000) as u64);
     let found = runtime()
         .block_on(MiceDiscovery::scan_mdns(dur))
@@ -1258,5 +1418,71 @@ mod tests {
         assert!(sink_res.audio_aac_packets >= 5, "sink should receive ADTS AAC-LC packets");
         assert_eq!(sink_res.audio_lpcm_packets, 0, "should not emit LPCM when AAC negotiated");
         assert_eq!(sink_res.ts_cc_errors, 0, "zero MPEG-TS continuity errors");
+    }
+
+    #[test]
+    fn source_clock_mapper_preserves_60hz_cfr_across_idr_jitter() {
+        let mut mapper = SourceClockMapper::default();
+        let offset = 7_200; // 80 ms
+        let mut prev_pts = None;
+        for i in 0..1_200u64 {
+            // Exact 60.00 Hz CFR source timestamps (from EglSurfacePacer nextTickNs)
+            let pts_us = 1_000_000 + (i * 1_000_000) / 60;
+            // Simulate realistic MediaCodec encode jitter: +28 ms on every 120th IDR frame
+            let jitter_90k = if i % 120 == 0 && i > 0 { 2_520 } else { 0 };
+            let pcr = 90_000 + i * 1_500 + jitter_90k;
+            let mapped = mapper.map_video_pts(pts_us, pcr, offset);
+            if let Some(prev) = prev_pts {
+                let delta = mapped - prev;
+                assert!(
+                    (1_498..=1_502).contains(&delta),
+                    "frame {i}: expected exact 16.67ms (1500 ticks) CFR step, got {delta}"
+                );
+            }
+            prev_pts = Some(mapped);
+        }
+    }
+
+    #[test]
+    fn android_ffi_stop_is_idempotent_for_split_teardown_and_destroy() {
+        let rt = runtime();
+        let sink_stop = Arc::new(AtomicBool::new(false));
+        let sink_stop_w = sink_stop.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let sink_cfg = MiracastSinkConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mice_port: 0,
+            rtp_port: 0,
+            dump_ts_path: None,
+            max_duration: Some(Duration::from_secs(5)),
+            trigger_m13_after: None,
+        };
+        let sink_handle =
+            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+        let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
+
+        let session = AndroidCastSession::start(
+            "127.0.0.1",
+            mice_addr.port(),
+            "Pixel Idempotent Stop",
+            1920,
+            1080,
+            60,
+            false,
+            8_000,
+            80,
+            "normal",
+            true,
+            false,
+        )
+        .expect("start session");
+
+        // Simulates nativeTeardownNetwork(h) followed by nativeDestroySession(h) -> Drop.
+        session.stop();
+        session.stop();
+        drop(session);
+
+        let sink_res = rt.block_on(sink_handle).unwrap().expect("sink ran cleanly");
+        assert_eq!(sink_res.ts_sync_errors, 0);
     }
 }

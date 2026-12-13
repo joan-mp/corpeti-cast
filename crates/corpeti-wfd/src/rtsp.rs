@@ -505,14 +505,17 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
             loop {
                 tokio::select! {
                     Some(done_tx) = teardown_rx.recv() => {
+                        let td_start = Instant::now();
                         let m5_td = format!(
                             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: {}\r\nSession: {}\r\nContent-Type: text/parameters\r\nContent-Length: 30\r\n\r\nwfd_trigger_method: TEARDOWN\r\n",
                             cseq, session_id
                         );
+                        info!("RTSP sending M5 TEARDOWN (CSeq={} Session={})", cseq, session_id);
                         let _ = write_rtsp(&mut writer, &m5_td).await;
                         // Complete the WFD §6.1.12 M5 -> M8 handshake: wait briefly for Sink's
                         // `200 OK` + `TEARDOWN` request and reply `200 OK` before closing TCP.
                         let deadline = Instant::now() + Duration::from_millis(1200);
+                        let mut got_m8 = false;
                         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                             match tokio::time::timeout(rem, read_rtsp_message(&mut reader)).await {
                                 Ok(Ok(msg @ RtspMessage::Request { .. })) => {
@@ -524,13 +527,28 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
                                                 session_id
                                             );
                                             let _ = write_rtsp(&mut writer, &resp).await;
+                                            got_m8 = true;
+                                            info!("RTSP completed M5->M8 TEARDOWN handshake in {} ms", td_start.elapsed().as_millis());
                                             break;
                                         }
                                     }
                                 }
-                                Ok(Ok(RtspMessage::Response { .. })) => continue,
-                                _ => break,
+                                Ok(Ok(RtspMessage::Response { status_code, .. })) => {
+                                    info!("RTSP M5 response {} in {} ms", status_code, td_start.elapsed().as_millis());
+                                    continue;
+                                }
+                                Ok(Err(e)) => {
+                                    info!("RTSP teardown read ended ({}) in {} ms", e, td_start.elapsed().as_millis());
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!("RTSP M8 TEARDOWN wait timed out after {} ms", td_start.elapsed().as_millis());
+                                    break;
+                                }
                             }
+                        }
+                        if !got_m8 {
+                            info!("RTSP teardown closing without explicit M8 after {} ms", td_start.elapsed().as_millis());
                         }
                         let _ = done_tx.send(());
                         break;

@@ -629,6 +629,7 @@ async fn run_cast_session(
         .name("corpeti-rtp-pump".into())
         .spawn(move || {
             let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, Some(neg_audio_codec));
+            muxer.set_target_fps(neg_fps);
             let mut ts_buf = Vec::with_capacity(256 * 1024);
             let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
             let mut pcr_ts_buf = Vec::with_capacity(1024);

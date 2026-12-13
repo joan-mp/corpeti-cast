@@ -69,9 +69,9 @@ import androidx.compose.ui.unit.sp
 import dev.corpeti.cast.R
 import dev.corpeti.cast.data.AudioCodecOption
 import dev.corpeti.cast.data.CastSettings
+import dev.corpeti.cast.data.EncoderOption
 import dev.corpeti.cast.data.LatencyPreset
 import dev.corpeti.cast.data.ResolutionPreset
-import dev.corpeti.cast.data.VideoCodecOption
 import dev.corpeti.cast.nativebridge.DiscoveredTv
 import dev.corpeti.cast.service.CastUiState
 import dev.corpeti.cast.ui.theme.CorpetiAcidLime
@@ -267,7 +267,7 @@ fun CastScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "${settings.resolution.label} · ${settings.latency.shortLabel}",
+                    text = "${settings.resolution.label} · ${settings.latency.shortLabel} · ${settings.bitrateMbps} Mbps",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -524,14 +524,14 @@ private fun AdvancedSettingsSheet(
         }
         Spacer(Modifier.height(16.dp))
 
-        // Video codec
-        SettingLabel("Video Codec")
+        // Video encoder (Hardware vs OpenH264 standard compatibility mode for strict TV decoders)
+        SettingLabel("Video Encoder")
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            VideoCodecOption.entries.forEachIndexed { idx, option ->
+            EncoderOption.entries.forEachIndexed { idx, option ->
                 SegmentedButton(
-                    selected = settings.videoCodec == option,
-                    onClick = { onUpdateSettings(settings.copy(videoCodec = option)) },
-                    shape = SegmentedButtonDefaults.itemShape(idx, VideoCodecOption.entries.size),
+                    selected = settings.encoder == option,
+                    onClick = { onUpdateSettings(settings.copy(encoder = option)) },
+                    shape = SegmentedButtonDefaults.itemShape(idx, EncoderOption.entries.size),
                     label = { Text(option.label) },
                 )
             }

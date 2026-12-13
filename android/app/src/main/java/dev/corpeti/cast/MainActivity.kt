@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private var settings by mutableStateOf(CastSettings())
     private var selectedDeviceId by mutableStateOf<String?>(null)
     private var pendingTarget: DiscoveredTv? = null
+    private var startingCast = false
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -50,8 +52,11 @@ class MainActivity : ComponentActivity() {
         pendingTarget = null
         val data = result.data
         if (result.resultCode != Activity.RESULT_OK || data == null || target == null) {
+            startingCast = false
             return@registerForActivityResult
         }
+        startingCast = true
+        discovery.stopScan()
         startCastService(target, result.resultCode, data)
     }
 
@@ -68,6 +73,13 @@ class MainActivity : ComponentActivity() {
                 val castState by CastForegroundService.state.collectAsState()
                 val devices by discovery.devices.collectAsState()
                 val scanning by discovery.scanning.collectAsState()
+
+                LaunchedEffect(castState) {
+                    if (castState !is CastUiState.Idle) {
+                        startingCast = false
+                        discovery.stopScan()
+                    }
+                }
 
                 CastScreen(
                     castState = castState,
@@ -94,6 +106,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDisconnect = {
+                        startingCast = false
                         val stopIntent = Intent(this, CastForegroundService::class.java).apply {
                             action = CastForegroundService.ACTION_STOP
                         }
@@ -113,7 +126,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (CastForegroundService.state.value is CastUiState.Idle && !discovery.scanning.value) {
+        val state = CastForegroundService.state.value
+        if (state !is CastUiState.Idle) {
+            startingCast = false
+            discovery.stopScan()
+            return
+        }
+        if (pendingTarget == null && !startingCast && !discovery.scanning.value) {
             discovery.startScan()
         }
     }
@@ -125,6 +144,9 @@ class MainActivity : ComponentActivity() {
 
     private fun beginConnect(target: DiscoveredTv) {
         pendingTarget = target
+        startingCast = true
+        // Stop mDNS + MulticastLock BEFORE connecting so the Wi-Fi radio stays dedicated to RTP!
+        discovery.stopScan()
         val missing = mutableListOf<String>()
         if (settings.includeAudio &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
@@ -160,6 +182,7 @@ class MainActivity : ComponentActivity() {
             putExtra(CastForegroundService.EXTRA_HEIGHT, settings.resolution.height)
             putExtra(CastForegroundService.EXTRA_FPS, settings.resolution.fps)
             putExtra(CastForegroundService.EXTRA_HEVC, settings.videoCodec.isHevc)
+            putExtra(CastForegroundService.EXTRA_COMPAT_ENCODER, settings.encoder.useCompatSoftware)
             putExtra(CastForegroundService.EXTRA_BITRATE_MBPS, settings.bitrateMbps)
             putExtra(CastForegroundService.EXTRA_PLAYOUT_MS, settings.latency.playoutMs)
             putExtra(CastForegroundService.EXTRA_SINK_LATENCY, settings.latency.sinkMode)
