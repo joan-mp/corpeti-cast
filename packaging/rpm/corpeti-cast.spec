@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -66,6 +66,11 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Mon Dec 14 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.2.1-1
+- Fixed Android Broadcom bcmdhd Wi-Fi tx_bad drops (removed WIFI_MODE_FULL_LOW_LATENCY, AC_BE QoS, 8-packet A-MPDU RTP batching)
+- Fixed official MS-MICE §2.2.7 TLV IDs and M5->M8 + STOP_PROJECTION teardown settle for instant LG TV reconnect
+- Added OpenGL ES 2.0 / EGL14 Constant-Frame-Rate 60 Hz GPU pacer, H.264 SPS VUI timing_info injection, strict ISO 13818-1 PCR cadence, and Android Quick Settings tile
+
 * Sun Dec 13 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.2.0-1
 - Fixed Linux PipeWire audio crackling (non-clock buffered capture + power-of-2 quantum)
 - Added experimental Android 10+ APK (`android/` + `corpeti-android-ffi`)
