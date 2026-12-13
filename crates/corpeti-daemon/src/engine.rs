@@ -641,6 +641,12 @@ async fn run_cast_session(
                 (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
             };
 
+            // Keep at least a 40 ms jitter cushion on audio PTS (handles 21.3 ms browser
+            // PipeWire quanta + window-drag/mode-switch spikes without crackling) while video
+            // stays at the ultra-low 20 ms playout offset (20 ms A/V delta is imperceptible).
+            const MIN_AUDIO_PLAYOUT_90K: u64 = 3_600; // 40 ms
+            let audio_offset_90k = playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K);
+
             let drain_audio = |muxer: &mut MpegTsMuxer,
                                rtp: &mut RtpPacerSender,
                                audio_ts_buf: &mut Vec<u8>,
@@ -652,9 +658,9 @@ async fn run_cast_session(
                         continue;
                     }
                     let pcr = now_90k();
-                    let target_pts = pcr.wrapping_add(playout_offset_90k);
+                    let target_pts = pcr.wrapping_add(audio_offset_90k);
                     let step_90k = aframe.duration_90k().max(150);
-                    let Some(apts) = next_audio_pts(audio_pts_cursor, target_pts, step_90k, a_rx.len(), playout_offset_90k) else {
+                    let Some(apts) = next_audio_pts(audio_pts_cursor, target_pts, step_90k, a_rx.len(), audio_offset_90k) else {
                         continue;
                     };
 
@@ -722,8 +728,8 @@ async fn run_cast_session(
                     }
                 }
 
-                // 4. Pull next encoded video Access Unit (distinguishing Timeout vs Disconnected!)
-                match v_rx.recv_timeout(Duration::from_millis(8)) {
+                // 4. Pull next encoded video Access Unit (3 ms timeout keeps audio smooth during mode swaps!)
+                match v_rx.recv_timeout(Duration::from_millis(3)) {
                     Ok(vframe) => {
                         if is_paused || is_blank || is_freeze {
                             continue;
@@ -1287,6 +1293,26 @@ mod tests {
             assert_eq!(burst.last(), Some(&97_200));
             assert_eq!(next_audio_pts(&mut cursor, 97_200 + step, step, 0, 7_200), Some(97_200 + step));
             assert_eq!(next_audio_pts(&mut cursor, 187_200, step, 0, 7_200), Some(187_200));
+        }
+    }
+
+    #[test]
+    fn browser_21ms_audio_burst_drops_zero_packets_at_40ms_audio_cushion() {
+        let audio_offset = 3_600; // 40 ms
+        let step = 900; // 10 ms LPCM chunk
+        let mut cursor = None;
+        let mut pcr = 90_000u64;
+        // 1024-sample (21.3 ms) browser burst yields 2-3 queued 10 ms chunks at once
+        for burst_idx in 0..200u64 {
+            let chunks = if burst_idx % 3 == 0 { 3 } else { 2 };
+            let mut emitted = 0;
+            for rem in (0..chunks).rev() {
+                let pts = next_audio_pts(&mut cursor, pcr + audio_offset, step, rem, audio_offset);
+                assert!(pts.is_some(), "burst {burst_idx} rem {rem} dropped audio chunk!");
+                emitted += 1;
+            }
+            assert_eq!(emitted, chunks);
+            pcr += (chunks as u64) * step;
         }
     }
 

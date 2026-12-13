@@ -138,7 +138,8 @@ impl AudioRouterHandle {
         }
 
         let routing_mode = Arc::new(AtomicU8::new(mode_to_u8(initial_mode)));
-        let (tx, rx): (Sender<AudioCaptureFrame>, Receiver<AudioCaptureFrame>) = bounded(8);
+        // 32 × 10 ms = 320 ms buffer headroom so brief compositor/window-drag spikes never drop audio!
+        let (tx, rx): (Sender<AudioCaptureFrame>, Receiver<AudioCaptureFrame>) = bounded(32);
         let rx_for_drop = rx.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
 
@@ -189,17 +190,17 @@ impl AudioRouterHandle {
                                         lpcm_chunk_pts = Some(pts_90k);
                                     }
                                     lpcm_accum.extend_from_slice(&data);
-                                    // Emit 5 ms (960 bytes = 3 WFD LPCM units = 240 stereo samples) packets immediately
-                                    while lpcm_accum.len() >= 960 {
-                                        let chunk: Vec<u8> = lpcm_accum.drain(..960).collect();
+                                    // Emit 10 ms (1920 bytes = 6 WFD LPCM units = 480 stereo samples) packets
+                                    while lpcm_accum.len() >= 1920 {
+                                        let chunk: Vec<u8> = lpcm_accum.drain(..1920).collect();
                                         let p = lpcm_chunk_pts.unwrap_or(pts_90k);
-                                        // 240 samples at 48 kHz = 450 ticks on 90 kHz clock
-                                        lpcm_chunk_pts = Some(p.wrapping_add(450));
+                                        // 480 samples at 48 kHz = 900 ticks on 90 kHz clock
+                                        lpcm_chunk_pts = Some(p.wrapping_add(900));
                                         let aframe = AudioCaptureFrame {
                                             codec: AudioCodec::Lpcm48k,
                                             data: chunk,
                                             pts_90k: p,
-                                            samples_per_channel: 240, // 5 ms @ 48 kHz = 450 ticks
+                                            samples_per_channel: 480, // 10 ms @ 48 kHz = 900 ticks
                                         };
                                         match tx.try_send(aframe) {
                                             Ok(()) => {}
@@ -323,19 +324,19 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
         // when the user switches output devices in the system volume picker!
         format!(
             "pipewiresrc target-object={sink_name} client-name=corpeti-cast-audio do-timestamp=true \
-             stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,node.dont-move=true,node.dont-fallback=true,node.latency=(string)240/48000,media.role=Screen\" \
+             stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,node.dont-move=true,node.dont-fallback=true,node.latency=(string)480/48000,media.role=Screen\" \
              ! audio/x-raw,format=S16LE,rate=48000,channels=2"
         )
     } else {
         format!(
-            "pulsesrc device={sink_name}.monitor buffer-time=6000 latency-time=3000 ! audio/x-raw,format=S16LE,rate=48000,channels=2"
+            "pulsesrc device={sink_name}.monitor buffer-time=12000 latency-time=6000 ! audio/x-raw,format=S16LE,rate=48000,channels=2"
         )
     };
 
     match codec {
         AudioCodec::Lpcm48k => {
             format!(
-                "{src} ! appsink name=asink sync=false drop=true max-buffers=8 emit-signals=false"
+                "{src} ! appsink name=asink sync=false drop=true max-buffers=32 emit-signals=false"
             )
         }
         AudioCodec::AacLc48k => {
@@ -345,7 +346,7 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
                 "avenc_aac bitrate=192000"
             };
             format!(
-                "{src} ! audioconvert ! {aac_enc} ! aacparse ! audio/mpeg,stream-format=adts ! appsink name=asink sync=false drop=true max-buffers=8 emit-signals=false"
+                "{src} ! audioconvert ! {aac_enc} ! aacparse ! audio/mpeg,stream-format=adts ! appsink name=asink sync=false drop=true max-buffers=32 emit-signals=false"
             )
         }
     }
