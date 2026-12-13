@@ -309,7 +309,7 @@ fn next_audio_pts(
     remaining: usize,
     offset: u64,
 ) -> Option<u64> {
-    const MAX_SKEW: u64 = 3_150; // 35 ms
+    const MAX_SKEW: u64 = 4_050; // 45 ms (absorbs 21.3 ms PipeWire quantum + jitter spikes without drops)
     // With a short playout delay, queued audio has less room before it would be late.
     let max_lag = max_lag_below_target(offset, MAX_SKEW);
     let age = (remaining as u64).saturating_mul(step);
@@ -603,6 +603,8 @@ async fn run_cast_session(
     let (v_swap_tx, v_swap_rx) =
         crossbeam_channel::bounded::<crossbeam_channel::Receiver<corpeti_media::EncodedVideoFrame>>(4);
     let a_rx = audio_router.frames_rx.clone();
+    let a_bytes_cap = audio_router.bytes_captured.clone();
+    let a_ch_drops = audio_router.channel_drops.clone();
     let neg_audio_codec = active_rtsp.negotiated.audio.codec;
     let video_is_hevc = config.video.codec == VideoCodec::Hevc;
     let blank_flag = Arc::new(AtomicBool::new(false));
@@ -641,10 +643,10 @@ async fn run_cast_session(
                 (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
             };
 
-            // Keep at least a 40 ms jitter cushion on audio PTS (handles 21.3 ms browser
-            // PipeWire quanta + window-drag/mode-switch spikes without crackling) while video
-            // stays at the ultra-low 20 ms playout offset (20 ms A/V delta is imperceptible).
-            const MIN_AUDIO_PLAYOUT_90K: u64 = 3_600; // 40 ms
+            // Keep at least a 50 ms jitter cushion on audio PTS (handles 21.3 ms desktop
+            // PipeWire quanta + window-drag/mode-switch jitter spikes without crackling) while
+            // video stays at the ultra-low 20 ms playout offset (30 ms A/V delta is imperceptible).
+            const MIN_AUDIO_PLAYOUT_90K: u64 = 4_500; // 50 ms
             let audio_offset_90k = playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K);
 
             let drain_audio = |muxer: &mut MpegTsMuxer,
@@ -660,9 +662,16 @@ async fn run_cast_session(
                     let pcr = now_90k();
                     let target_pts = pcr.wrapping_add(audio_offset_90k);
                     let step_90k = aframe.duration_90k().max(150);
+                    let prev_cursor = *audio_pts_cursor;
                     let Some(apts) = next_audio_pts(audio_pts_cursor, target_pts, step_90k, a_rx.len(), audio_offset_90k) else {
+                        pump_metrics.audio_pts_drops.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
+                    if let Some(expected) = prev_cursor {
+                        if apts != expected {
+                            pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
 
                     audio_ts_buf.clear();
                     let payload = match aframe.codec {
@@ -881,6 +890,8 @@ async fn run_cast_session(
         );
         let mut telemetry_tick = tokio::time::interval(Duration::from_millis(500));
         let mut log_tick_counter: u64 = 0;
+        let mut last_log_a_cap: u64 = 0;
+        let mut last_log_a_out: u64 = 0;
         let mut recent_m13_times: Vec<Instant> = Vec::new();
         let mut last_m13_at: Option<Instant> = None;
         let mut current_bitrate_kbps = config.video.bitrate_kbps;
@@ -933,8 +944,17 @@ async fn run_cast_session(
                     // Emit structured 1-second session summary (every 2nd 500ms tick)
                     log_tick_counter += 1;
                     if log_tick_counter % 2 == 0 {
+                        let a_cap_now = a_bytes_cap.load(Ordering::Relaxed);
+                        let a_out_now = metrics.audio_bytes_encoded.load(Ordering::Relaxed);
+                        let a_in_kbps = (a_cap_now.saturating_sub(last_log_a_cap) as f64 * 8.0) / 1000.0;
+                        let a_out_kbps = (a_out_now.saturating_sub(last_log_a_out) as f64 * 8.0) / 1000.0;
+                        last_log_a_cap = a_cap_now;
+                        last_log_a_out = a_out_now;
+                        let a_ch_d = a_ch_drops.load(Ordering::Relaxed);
+                        let a_pts_d = metrics.audio_pts_drops.load(Ordering::Relaxed);
+                        let a_pts_j = metrics.audio_pts_reanchors.load(Ordering::Relaxed);
                         info!(
-                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms bitrate={:.1}Mbps m13={} eagain={}",
+                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms bitrate={:.1}Mbps audio={:.0}/{:.0}kbps(cd={} pd={} pj={}) m13={} eagain={}",
                             session_id,
                             snap.memory_path,
                             snap.video_fps,
@@ -945,6 +965,11 @@ async fn run_cast_session(
                             snap.max_frame_gap_ms,
                             snap.queue_age_us as f64 / 1000.0,
                             snap.video_bitrate_kbps / 1000.0,
+                            a_in_kbps,
+                            a_out_kbps,
+                            a_ch_d,
+                            a_pts_d,
+                            a_pts_j,
                             snap.m13_idr_requests,
                             snap.socket_eagain_events
                         );
@@ -1297,18 +1322,28 @@ mod tests {
     }
 
     #[test]
-    fn browser_21ms_audio_burst_drops_zero_packets_at_40ms_audio_cushion() {
-        let audio_offset = 3_600; // 40 ms
+    fn browser_21ms_audio_burst_drops_zero_packets_at_50ms_audio_cushion() {
+        let audio_offset = 4_500; // 50 ms
         let step = 900; // 10 ms LPCM chunk
         let mut cursor = None;
         let mut pcr = 90_000u64;
-        // 1024-sample (21.3 ms) browser burst yields 2-3 queued 10 ms chunks at once
+        // 1024-sample (21.3 ms) PipeWire quantum yields 2-3 chunks normally and up to 4 on a jitter spike
         for burst_idx in 0..200u64 {
-            let chunks = if burst_idx % 3 == 0 { 3 } else { 2 };
+            let chunks = if burst_idx % 25 == 10 {
+                4
+            } else if burst_idx % 3 == 0 {
+                3
+            } else {
+                2
+            };
             let mut emitted = 0;
             for rem in (0..chunks).rev() {
+                let prev = cursor;
                 let pts = next_audio_pts(&mut cursor, pcr + audio_offset, step, rem, audio_offset);
                 assert!(pts.is_some(), "burst {burst_idx} rem {rem} dropped audio chunk!");
+                if let Some(expected) = prev {
+                    assert_eq!(pts, Some(expected), "burst {burst_idx} rem {rem} caused PTS jump!");
+                }
                 emitted += 1;
             }
             assert_eq!(emitted, chunks);

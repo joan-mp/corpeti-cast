@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use corpeti_core::{AudioCodec, AudioRoutingMode};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -44,6 +44,8 @@ pub struct AudioRouterHandle {
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     pub frames_rx: Receiver<AudioCaptureFrame>,
+    pub bytes_captured: Arc<AtomicU64>,
+    pub channel_drops: Arc<AtomicU64>,
     synthetic: bool,
 }
 
@@ -157,6 +159,10 @@ impl AudioRouterHandle {
 
         let w_stop = stop_flag.clone();
         let w_mode = routing_mode.clone();
+        let bytes_captured = Arc::new(AtomicU64::new(0));
+        let channel_drops = Arc::new(AtomicU64::new(0));
+        let w_bytes = bytes_captured.clone();
+        let w_drops = channel_drops.clone();
 
         let worker = std::thread::Builder::new()
             .name("corpeti-aenc".into())
@@ -176,6 +182,7 @@ impl AudioRouterHandle {
                             // naturally feeds silence here and immediately resumes TV audio the
                             // moment they switch back to the TV output.
                             let _ = w_mode.load(Ordering::Relaxed);
+                            w_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
 
                             let pts_90k = if raw_pts_ns != GST_CLOCK_TIME_NONE {
                                 let base = *base_pts_ns.get_or_insert(raw_pts_ns);
@@ -205,6 +212,7 @@ impl AudioRouterHandle {
                                         match tx.try_send(aframe) {
                                             Ok(()) => {}
                                             Err(crossbeam_channel::TrySendError::Full(f)) => {
+                                                w_drops.fetch_add(1, Ordering::Relaxed);
                                                 let _ = rx_for_drop.try_recv();
                                                 let _ = tx.try_send(f);
                                             }
@@ -249,6 +257,8 @@ impl AudioRouterHandle {
             stop_flag,
             worker: Some(worker),
             frames_rx: rx,
+            bytes_captured,
+            channel_drops,
             synthetic,
         })
     }
@@ -319,12 +329,17 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
             .to_string()
     } else if gst.has_element("pipewiresrc") {
         // Native PipeWire capture pinned strictly to the virtual TV sink monitor.
-        // `node.dont-move=true`, `node.dont-reconnect=true`, and `node.dont-fallback=true`
-        // prevent WirePlumber from re-linking this stream to the laptop speakers' monitor
-        // when the user switches output devices in the system volume picker!
+        // - `provide-clock=false` prevents GStreamer from driving the pipeline off GstPipeWireClock
+        //   (which drops PipeWire quanta under desktop/video load -> <1500 kbps & audible crackling).
+        // - `min-buffers=16` guarantees PipeWire's RT thread always has free ring buffers.
+        // - Power-of-2 `node.latency=1024/48000` (21.33 ms) matches PipeWire's default desktop
+        //   quantum so media players (mpv/Cine, VLC, browsers) never XRUN on a forced 256-sample
+        //   (5.33 ms) quantum, while capping burst size to <= 3 × 10 ms LPCM chunks.
+        // - `node.dont-move/dont-reconnect/dont-fallback=true` keeps TV audio isolated when
+        //   switching outputs in the GNOME system volume picker.
         format!(
-            "pipewiresrc target-object={sink_name} client-name=corpeti-cast-audio do-timestamp=true \
-             stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,node.dont-move=true,node.dont-fallback=true,node.latency=(string)480/48000,media.role=Screen\" \
+            "pipewiresrc target-object={sink_name} client-name=corpeti-cast-audio do-timestamp=true provide-clock=false min-buffers=16 \
+             stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,node.dont-move=true,node.dont-fallback=true,node.latency=(string)1024/48000,media.role=Screen\" \
              ! audio/x-raw,format=S16LE,rate=48000,channels=2"
         )
     } else {
@@ -336,7 +351,7 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
     match codec {
         AudioCodec::Lpcm48k => {
             format!(
-                "{src} ! appsink name=asink sync=false drop=true max-buffers=32 emit-signals=false"
+                "{src} ! appsink name=asink sync=false drop=false max-buffers=64 emit-signals=false"
             )
         }
         AudioCodec::AacLc48k => {
@@ -346,7 +361,7 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
                 "avenc_aac bitrate=192000"
             };
             format!(
-                "{src} ! audioconvert ! {aac_enc} ! aacparse ! audio/mpeg,stream-format=adts ! appsink name=asink sync=false drop=true max-buffers=32 emit-signals=false"
+                "{src} ! audioconvert ! {aac_enc} ! aacparse ! audio/mpeg,stream-format=adts ! appsink name=asink sync=false drop=false max-buffers=64 emit-signals=false"
             )
         }
     }
@@ -370,4 +385,30 @@ fn set_default_sink(target_sink: &str) -> Result<()> {
     // user later switches back to laptop speakers in the system volume picker).
     run_pactl(&["set-default-sink", target_sink])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_audio_pipeline_uses_non_clock_buffered_power_of_two_quantum_and_isolation() {
+        let Ok(gst) = GstDyn::global() else {
+            return;
+        };
+        if !gst.has_element("pipewiresrc") {
+            return;
+        }
+        let desc = build_audio_pipeline("corpeti_cast_test", AudioCodec::Lpcm48k, false, gst);
+        assert!(desc.contains("provide-clock=false"), "missing provide-clock=false: {desc}");
+        assert!(desc.contains("min-buffers=16"), "missing min-buffers=16: {desc}");
+        assert!(
+            desc.contains("node.latency=(string)1024/48000"),
+            "missing power-of-2 1024/48000 quantum: {desc}"
+        );
+        assert!(desc.contains("node.dont-move=true"), "missing dont-move: {desc}");
+        assert!(desc.contains("node.dont-reconnect=true"), "missing dont-reconnect: {desc}");
+        assert!(desc.contains("node.dont-fallback=true"), "missing dont-fallback: {desc}");
+        assert!(desc.contains("drop=false"), "appsink must not drop audio buffers: {desc}");
+    }
 }
