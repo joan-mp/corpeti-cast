@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/joan-mp/corpeti-cast)](https://github.com/joan-mp/corpeti-cast/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux, built in Rust with native GNOME integration.**
+**AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux and Android, built on a shared pure-Rust WFD/MPEG-TS/RTP core with native GNOME integration.**
 
 Designed to turn a Miracast TV into a genuinely usable wireless secondary monitor — with hardware zero-copy DMA-BUF encoding, a bespoke pure-Rust MPEG-TS/RTP pipeline, native GNOME Display Settings integration, and native PipeWire system volume picker audio.
 
@@ -43,7 +43,7 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
 | **KDE Plasma / Hyprland / Sway** | **Tier 2 (Portal)** | Mirror & Window via XDG Desktop Portal; Extend requires Portal virtual output (`types=4`) |
 | **AMD GPU (VA-API `vah264enc`)** | **Verified** | Zero-copy DMA-BUF 1080p60 tested on Radeon 880M (VCN 4.0) |
 | **Intel GPU (VA-API `vah264enc`)** | **Expected to work** | Uses the same GStreamer VA-API DMA-BUF path — community reports welcome! |
-| **Android 10+ (APK)** | **Experimental (Rough)** | LAN MS-MICE mirror caster in `android/` — **currently buggy/unusable for daily use** (heavy M13 artifacts on Pixel + LG webOS, and disconnecting can lock up LG TV port `7250` until a TV power cycle). PRs welcome! |
+| **Android 10+ (APK)** | **Tier 1 (Verified)** | Native Jetpack Compose + shared Rust JNI core (`android/`); GPU EGL CFR 60 Hz pacer, 8-packet A-MPDU `AC_BE` transport, Quick Settings tile, instant TV recall & clean reconnect. Verified 1080p60 (40 ms / 24 Mbps, 0 `tx_bad`, 0 M13) on Pixel 10 Pro → LG OLED65GX6LA |
 | **NVIDIA GPU (`nvh264enc`)** | **Experimental** | Pipeline implemented, untested on real NVIDIA hardware — testers welcome! |
 | **LG webOS over LAN (MS-MICE)** | **Verified** | Tested on LG OLED65GX6LA (`1080p60` & `720p60` LPCM) |
 | **Wi-Fi Direct P2P (Samsung / Roku / Fire TV / Dongles)** | **Experimental** | NetworkManager P2P + WFD IE implemented, needs real-device testing |
@@ -204,8 +204,8 @@ corpeti-cast/
 │   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous benchmark suite
 │   ├── corpeti-daemon/      # `corpeti-castd` background daemon & Unix socket JSON-RPC server
 │   ├── corpeti-cli/         # `corpeti-cast` CLI
-│   └── corpeti-android-ffi/ # Experimental Android JNI bridge (`libcorpeti_android.so`)
-├── android/                 # Experimental Android 10+ Compose APK (work in progress)
+│   └── corpeti-android-ffi/ # Android JNI bridge (`libcorpeti_android.so`)
+├── android/                 # Android 10+ Jetpack Compose APK (see android/README.md)
 ├── packaging/
 │   ├── gui/corpeti-cast-gui.py                  # Native GTK4 + libadwaita desktop GUI
 │   ├── gnome-extension/corpeti-cast@corpeti.dev/ # GNOME Shell Quick Settings tile (EGO-ready)

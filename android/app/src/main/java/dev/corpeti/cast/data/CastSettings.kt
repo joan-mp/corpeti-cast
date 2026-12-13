@@ -31,11 +31,11 @@ enum class EncoderOption(val label: String, val useCompatSoftware: Boolean) {
 
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
-    val latency: LatencyPreset = LatencyPreset.SMOOTH,
+    val latency: LatencyPreset = LatencyPreset.LOW,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
     val encoder: EncoderOption = EncoderOption.HARDWARE,
     val audioCodec: AudioCodecOption = AudioCodecOption.LPCM,
-    val bitrateMbps: Int = 6,
+    val bitrateMbps: Int = 14,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
