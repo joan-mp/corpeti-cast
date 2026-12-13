@@ -1,4 +1,5 @@
 /target
+/dist
 .remember/
 __pycache__/
 *.pyc

@@ -97,6 +97,16 @@ Run `corpeti-cast diag` after installing to verify GPU encoding, PipeWire, Mutte
 
 ## Install & Uninstall
 
+### Option A: Prebuilt Packages (GitHub Releases — No Rust Required)
+Download the latest release from **GitHub Releases**:
+- **Fedora / RHEL (`.rpm`)**: `sudo dnf install ./corpeti-cast-*.rpm && systemctl --user enable --now corpeti-castd.service`
+- **Ubuntu / Debian (`.deb`)**: `sudo apt install ./corpeti-cast_*.deb && systemctl --user enable --now corpeti-castd.service`
+- **Universal Linux tarball (`.tar.gz`)**: extract and run `./install.sh`
+- **Arch Linux (AUR)**: build directly with [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) (`makepkg -si`)
+- **Fedora COPR / RPM source build**: spec file ready at [packaging/rpm/corpeti-cast.spec](packaging/rpm/corpeti-cast.spec)
+- **GNOME Shell Extension bundle**: install `corpeti-cast@corpeti.dev.shell-extension.zip` (or build locally via `./scripts/package-gnome-extension.sh`) and enable with `gnome-extensions enable corpeti-cast@corpeti.dev`
+
+### Option B: Build & Install From Source
 Stop any active cast before reinstalling.
 
 ```bash
@@ -107,7 +117,7 @@ This builds `corpeti-cast` and `corpeti-castd`, installs them along with the nat
 
 > On GNOME Wayland, log out and back in once after first install so GNOME Shell loads the Quick Settings extension.
 
-To uninstall cleanly:
+To uninstall cleanly (source/tarball install):
 ```bash
 ./scripts/uninstall.sh
 ```
@@ -191,13 +201,22 @@ corpeti-cast/
 │   └── corpeti-cli/      # `corpeti-cast` CLI
 ├── packaging/
 │   ├── gui/corpeti-cast-gui.py                  # Native GTK4 + libadwaita desktop GUI
-│   ├── gnome-extension/corpeti-cast@corpeti.dev/ # GNOME Shell Quick Settings tile
+│   ├── gnome-extension/corpeti-cast@corpeti.dev/ # GNOME Shell Quick Settings tile (EGO-ready)
+│   ├── rpm/                                     # Fedora COPR spec & binary .rpm builder
+│   ├── deb/                                     # Debian/Ubuntu .deb builder
+│   ├── arch/PKGBUILD                            # Arch AUR corpeti-cast-git PKGBUILD
 │   ├── corpeti-castd.service
+│   ├── corpeti-castd.system.service
 │   ├── corpeti-cast.desktop
 │   └── corpeti-cast.svg
 ├── scripts/
 │   ├── install.sh
-│   └── uninstall.sh
+│   ├── install-prebuilt.sh
+│   ├── uninstall.sh
+│   └── package-gnome-extension.sh
+├── .github/
+│   ├── workflows/                               # CI (test/package) & tag-triggered Release workflows
+│   └── ISSUE_TEMPLATE/                          # Bug report & TV/GPU compatibility templates
 ├── docs/
 │   ├── PERFORMANCE_STUDY.md
 │   └── Corpeti-Cast-LG-Fix-Plan.md

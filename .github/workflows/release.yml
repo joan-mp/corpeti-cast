@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build & Package Linux Release (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package .tar.gz, .deb, .rpm, and GNOME Shell extension zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+
+          # 1. Universal prebuilt Linux tarball (no Rust toolchain required)
+          STAGE="dist/corpeti-cast-${VERSION}-x86_64-linux"
+          mkdir -p "${STAGE}/bin" "${STAGE}/packaging/gnome-extension/corpeti-cast@corpeti.dev"
+          install -m 755 target/release/corpeti-cast "${STAGE}/bin/corpeti-cast"
+          install -m 755 target/release/corpeti-castd "${STAGE}/bin/corpeti-castd"
+          install -m 755 packaging/gui/corpeti-cast-gui.py "${STAGE}/bin/corpeti-cast-gui"
+          install -m 644 packaging/corpeti-cast.desktop "${STAGE}/packaging/"
+          install -m 644 packaging/corpeti-cast.svg "${STAGE}/packaging/"
+          install -m 644 packaging/corpeti-castd.service "${STAGE}/packaging/"
+          install -m 644 packaging/gnome-extension/corpeti-cast@corpeti.dev/* "${STAGE}/packaging/gnome-extension/corpeti-cast@corpeti.dev/"
+          install -m 755 scripts/install-prebuilt.sh "${STAGE}/install.sh"
+          install -m 755 scripts/uninstall.sh "${STAGE}/uninstall.sh"
+          install -m 644 README.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          tar -C dist -czf "dist/corpeti-cast-${VERSION}-x86_64-linux.tar.gz" "corpeti-cast-${VERSION}-x86_64-linux"
+          rm -rf "${STAGE}"
+
+          # 2. Debian/Ubuntu .deb
+          ./packaging/deb/build-deb.sh "${VERSION}" dist
+
+          # 3. Fedora/RHEL .rpm
+          ./packaging/rpm/build-rpm.sh "${VERSION}" dist
+
+          # 4. extensions.gnome.org (EGO) zip bundle
+          ./scripts/package-gnome-extension.sh dist
+
+          # 5. Checksums
+          (cd dist && sha256sum *.tar.gz *.deb *.rpm *.zip > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.zip
+            dist/SHA256SUMS.txt

@@ -1,5 +1,6 @@
 // Corpeti Cast — Minimal GNOME Shell 45–52 Quick Settings Menu (Apple AirPlay Control Center style)
 // Clean menu: Device list · Extend / Mirror / Window · Settings (default 1080p60).
+// Compliant with extensions.gnome.org (EGO) lifecycle & cancellable subprocess guidelines.
 
 import Gio from 'gi://Gio';
 import GObject from 'gi://GObject';
@@ -10,18 +11,26 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const BIN_DIR = `${GLib.get_home_dir()}/.local/bin`;
-const CLI_BIN = `${BIN_DIR}/corpeti-cast`;
-const GUI_BIN = `${BIN_DIR}/corpeti-cast-gui`;
+const PROJECT_URL = 'https://github.com/corpeti/corpeti-cast';
 
-function runAsync(argv) {
+function resolveBin(name) {
+    const inPath = GLib.find_program_in_path(name);
+    if (inPath)
+        return inPath;
+    const local = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', name]);
+    if (GLib.file_test(local, GLib.FileTest.IS_EXECUTABLE))
+        return local;
+    return null;
+}
+
+function runAsync(argv, cancellable) {
     try {
         const proc = Gio.Subprocess.new(
             argv,
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
         );
         return new Promise((resolve) => {
-            proc.communicate_utf8_async(null, null, (p, res) => {
+            proc.communicate_utf8_async(null, cancellable, (p, res) => {
                 try {
                     const [, stdout] = p.communicate_utf8_finish(res);
                     resolve(stdout ?? '');
@@ -49,6 +58,9 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         this._castMode = 'extend';
         this._isActive = false;
         this._hasDevices = false;
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
+
         this.menu.setHeader('video-display-symbolic', 'Screen Cast', 'Corpeti Cast');
 
         // 1. Discovered Miracast displays
@@ -63,35 +75,55 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         this._windowItem = this.menu.addAction('Window', () => this._selectMode('window'));
         this._syncModeMarks();
 
-        // 3. Settings (opens full Corpeti Cast GUI) + conditional Disconnect when active
+        // 3. Conditional Disconnect + Settings (opens native GTK4/libadwaita GUI)
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._disconnectItem = this.menu.addAction('Disconnect', () => {
-            runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
+            const cli = resolveBin('corpeti-cast');
+            if (!cli)
+                return;
+            runAsync([cli, 'stop'], this._cancellable).then(() => {
+                if (!this._destroyed)
+                    this._setConnectedState(false, 'Off');
+            });
         });
         this._disconnectItem.visible = false;
 
         this.menu.addAction('Settings...', () => {
+            const gui = resolveBin('corpeti-cast-gui');
+            if (gui) {
+                try {
+                    Gio.Subprocess.new([gui], Gio.SubprocessFlags.NONE);
+                    return;
+                } catch (_e) {
+                    // Fall through to project URL if launch fails
+                }
+            }
             try {
-                Gio.Subprocess.new([GUI_BIN], Gio.SubprocessFlags.NONE);
+                Gio.AppInfo.launch_default_for_uri(PROJECT_URL, null);
             } catch (_e) {
-                GLib.spawn_command_line_async('corpeti-cast-gui');
+                // Ignore if no browser handler is registered
             }
         });
 
-        // Auto-sync status whenever the menu opens; only scan when idle or empty so switching modes mid-cast is instant
-        this.menu.connect('open-state-changed', (_menu, isOpen) => {
-            if (isOpen) {
+        // Auto-sync status whenever the menu opens; only scan when idle or empty so mode swaps are instant
+        this._menuOpenId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
+            if (isOpen && !this._destroyed) {
                 this._syncStatus();
-                if (!this._isActive || !this._hasDevices) {
+                if (!this._isActive || !this._hasDevices)
                     this._scanDevices();
-                }
             }
         });
 
         // Clicking the pill stops an active cast, or opens the picker when idle
-        this.connect('clicked', () => {
+        this._clickedId = this.connect('clicked', () => {
             if (this._isActive) {
-                runAsync([CLI_BIN, 'stop']).then(() => this._setConnectedState(false, 'Off'));
+                const cli = resolveBin('corpeti-cast');
+                if (cli) {
+                    runAsync([cli, 'stop'], this._cancellable).then(() => {
+                        if (!this._destroyed)
+                            this._setConnectedState(false, 'Off');
+                    });
+                }
             } else {
                 this.menu.open();
             }
@@ -99,36 +131,59 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
 
         this._syncStatus();
         this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+            if (this._destroyed)
+                return GLib.SOURCE_REMOVE;
             this._syncStatus();
             return GLib.SOURCE_CONTINUE;
         });
     }
 
     destroy() {
+        this._destroyed = true;
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
         if (this._pollId) {
             GLib.source_remove(this._pollId);
             this._pollId = 0;
         }
+        if (this._menuOpenId) {
+            this.menu.disconnect(this._menuOpenId);
+            this._menuOpenId = 0;
+        }
+        if (this._clickedId) {
+            this.disconnect(this._clickedId);
+            this._clickedId = 0;
+        }
+        this._indicatorIcon = null;
         super.destroy();
     }
 
     _setConnectedState(active, subtitle) {
+        if (this._destroyed)
+            return;
         this._isActive = active;
         this.checked = active;
         this.subtitle = subtitle;
         this._disconnectItem.visible = active;
-        if (this._indicatorIcon) {
+        if (this._indicatorIcon)
             this._indicatorIcon.visible = active;
-        }
     }
 
     _selectMode(mode) {
         this._castMode = mode;
         this._syncModeMarks();
+        const cli = resolveBin('corpeti-cast');
+        if (!cli)
+            return;
         // Always send the live mode switch to corpeti-castd (never gate on stale local
-        // checked/mode flags): if a cast is active it switches immediately with zero
-        // disconnect; if idle the daemon simply ignores it and the choice applies on connect.
-        runAsync([CLI_BIN, 'mode', mode]).then(() => this._syncStatus());
+        // flags): if a cast is active it switches immediately with zero disconnect; if
+        // idle the daemon ignores it and the chosen mode applies on next connect.
+        runAsync([cli, 'mode', mode], this._cancellable).then(() => {
+            if (!this._destroyed)
+                this._syncStatus();
+        });
     }
 
     _syncModeMarks() {
@@ -144,7 +199,14 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
     }
 
     async _syncStatus() {
-        const out = await runAsync([CLI_BIN, 'status', '--json']);
+        const cli = resolveBin('corpeti-cast');
+        if (!cli) {
+            this._setConnectedState(false, 'Not installed');
+            return;
+        }
+        const out = await runAsync([cli, 'status', '--json'], this._cancellable);
+        if (this._destroyed)
+            return;
         try {
             const parsed = JSON.parse(out.trim());
             const st = parsed?.state;
@@ -166,24 +228,31 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
                     this._syncModeMarks();
                 }
             }
-            if (st && (st.state === 'streaming' || st.state === 'paused')) {
+            if (st && (st.state === 'streaming' || st.state === 'paused'))
                 this._setConnectedState(true, st.device_name || 'Connected');
-            } else if (st && (st.state === 'connecting_transport' || st.state === 'negotiating_rtsp')) {
+            else if (st && (st.state === 'connecting_transport' || st.state === 'negotiating_rtsp'))
                 this._setConnectedState(true, 'Connecting...');
-            } else {
+            else
                 this._setConnectedState(false, 'Off');
-            }
         } catch (_e) {
             // Daemon unreachable or idle
         }
     }
 
     async _scanDevices() {
+        const cli = resolveBin('corpeti-cast');
+        if (!cli) {
+            this._renderMissingBackend();
+            return;
+        }
+
         this._devicesSection.removeAll();
         const scanningItem = new PopupMenu.PopupMenuItem('Searching...', {reactive: false});
         this._devicesSection.addMenuItem(scanningItem);
 
-        const out = await runAsync([CLI_BIN, 'scan', '--duration', '3', '--json']);
+        const out = await runAsync([cli, 'scan', '--duration', '3', '--json'], this._cancellable);
+        if (this._destroyed)
+            return;
         let devices = [];
         try {
             devices = JSON.parse(out.trim());
@@ -196,7 +265,25 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         this._renderDevices(connectable);
     }
 
+    _renderMissingBackend() {
+        if (this._destroyed)
+            return;
+        this._devicesSection.removeAll();
+        this._hasDevices = false;
+        const info = new PopupMenu.PopupMenuItem('corpeti-cast is not installed', {reactive: false});
+        this._devicesSection.addMenuItem(info);
+        this._devicesSection.addAction('Install Instructions...', () => {
+            try {
+                Gio.AppInfo.launch_default_for_uri(PROJECT_URL, null);
+            } catch (_e) {
+                // Ignore
+            }
+        });
+    }
+
     _renderDevices(devices) {
+        if (this._destroyed)
+            return;
         this._devicesSection.removeAll();
         this._hasDevices = Boolean(devices && devices.length > 0);
         if (!devices || devices.length === 0) {
@@ -208,15 +295,23 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
             const label = dev.name || dev.id;
             const target = dev.ip ? `${dev.ip}:${dev.port}` : dev.id;
             this._devicesSection.addAction(label, () => {
-                this._setConnectedState(true, `Connecting...`);
+                const cli = resolveBin('corpeti-cast');
+                if (!cli) {
+                    this._renderMissingBackend();
+                    return;
+                }
+                this._setConnectedState(true, 'Connecting...');
                 runAsync([
-                    CLI_BIN, 'cast', target,
+                    cli, 'cast', target,
                     '--mode', this._castMode,
                     '--width', '1920',
                     '--height', '1080',
                     '--fps', '60',
                     '--audio', 'tv',
-                ]).then(() => this._syncStatus());
+                ], this._cancellable).then(() => {
+                    if (!this._destroyed)
+                        this._syncStatus();
+                });
             });
         }
     }
@@ -235,7 +330,10 @@ class CorpetiCastIndicator extends QuickSettings.SystemIndicator {
     }
 
     destroy() {
-        this.quickSettingsItems.forEach(item => item.destroy());
+        this.quickSettingsItems.forEach((item) => item.destroy());
+        this.quickSettingsItems = [];
+        this._toggle = null;
+        this._indicator = null;
         super.destroy();
     }
 });

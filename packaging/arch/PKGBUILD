@@ -1,0 +1,65 @@
+# Maintainer: Corpeti Cast Contributors <dev@corpeti.dev>
+pkgname=corpeti-cast-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux"
+arch=('x86_64' 'aarch64')
+url="https://github.com/corpeti/corpeti-cast"
+license=('MIT' 'Apache-2.0')
+depends=(
+    'gstreamer'
+    'gst-plugins-base'
+    'gst-plugins-good'
+    'gst-plugins-bad'
+    'gst-plugin-pipewire'
+    'libpulse'
+    'gtk4'
+    'libadwaita'
+    'python-gobject'
+)
+makedepends=('cargo' 'git')
+optdepends=(
+    'gnome-shell: Native GNOME Quick Settings Screen Cast tile and Mutter virtual monitor'
+    'networkmanager: Wi-Fi Direct P2P Miracast discovery and pairing'
+)
+provides=('corpeti-cast')
+conflicts=('corpeti-cast')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd corpeti-cast
+    printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd corpeti-cast
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd corpeti-cast
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+package() {
+    cd corpeti-cast
+    install -Dm755 target/release/corpeti-cast "${pkgdir}/usr/bin/corpeti-cast"
+    install -Dm755 target/release/corpeti-castd "${pkgdir}/usr/bin/corpeti-castd"
+    install -Dm755 packaging/gui/corpeti-cast-gui.py "${pkgdir}/usr/bin/corpeti-cast-gui"
+
+    install -Dm644 packaging/corpeti-cast.desktop "${pkgdir}/usr/share/applications/corpeti-cast.desktop"
+    install -Dm644 packaging/corpeti-cast.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/corpeti-cast.svg"
+    install -Dm644 packaging/corpeti-castd.system.service "${pkgdir}/usr/lib/systemd/user/corpeti-castd.service"
+
+    install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/metadata.json \
+        "${pkgdir}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/metadata.json"
+    install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
+        "${pkgdir}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/extension.js"
+
+    install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+    install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+}

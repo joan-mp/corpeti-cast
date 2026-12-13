@@ -555,6 +555,8 @@ mod tests {
         let use_va = gst.has_element("vah264enc") && gst.has_element("vapostproc");
         let pipe_str = if use_va {
             "videotestsrc num-buffers=8 ! video/x-raw,width=1280,height=720,framerate=60/1 ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! vah264enc name=enc bitrate=8000 b-frames=0 ref-frames=1 aud=true rate-control=cbr ! video/x-h264,stream-format=byte-stream,alignment=au ! h264parse config-interval=-1 ! appsink name=sink sync=false"
+        } else if gst.has_element("x264enc") {
+            "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=1280,height=720,framerate=60/1 ! x264enc name=enc tune=zerolatency speed-preset=ultrafast bitrate=8000 bframes=0 ref=1 aud=true ! video/x-h264,stream-format=byte-stream,alignment=au ! h264parse config-interval=-1 ! appsink name=sink sync=false"
         } else {
             "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=1280,height=720,framerate=60/1 ! openh264enc name=enc bitrate=8000000 ! video/x-h264,stream-format=byte-stream,alignment=au ! h264parse config-interval=-1 ! appsink name=sink sync=false"
         };

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    name: Build, Test & Lint (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GStreamer & FFmpeg runtime for tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            ffmpeg \
+            gjs \
+            rpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace unit & loopback Miracast tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Validate GTK4 GUI, GNOME extension, and shell scripts
+        run: |
+          python3 -m py_compile packaging/gui/corpeti-cast-gui.py
+          bash -n scripts/install.sh scripts/uninstall.sh scripts/install-prebuilt.sh \
+            scripts/package-gnome-extension.sh packaging/deb/build-deb.sh packaging/rpm/build-rpm.sh
+          ./scripts/package-gnome-extension.sh dist
+          ./packaging/deb/build-deb.sh 0.1.0 dist
+          ./packaging/rpm/build-rpm.sh 0.1.0 dist
+          ls -lh dist/
