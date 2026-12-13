@@ -228,8 +228,10 @@ class CastForegroundService : Service() {
                 override fun onStop() {
                     if (running.get()) {
                         Log.i(TAG, "MediaProjection revoked by system")
-                        stopCasting(resetToIdle = true)
-                        stopSelf()
+                        Thread({
+                            stopCasting(resetToIdle = true, waitForTeardown = true)
+                            mainHandler.post { stopSelf() }
+                        }, "corpeti-mp-stop").start()
                     }
                 }
             },
@@ -338,7 +340,8 @@ class CastForegroundService : Service() {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                // 5s GOP cuts unprovoked 100+ KB IDR Wi-Fi spikes by 2.5x (M13 still triggers instant IDRs on demand)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L) // 30 Hz smooth keepalive on static UI
                 if (lowLatencyExtras) {
                     setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
@@ -629,35 +632,32 @@ class CastForegroundService : Service() {
         stopSelf()
     }
 
+    @Synchronized
     private fun stopCasting(resetToIdle: Boolean, waitForTeardown: Boolean = false) {
         running.set(false)
-        releaseRadioLocks()
+        val cur = Thread.currentThread()
 
-        statsThread?.interrupt()
+        val st = statsThread
         statsThread = null
+        st?.interrupt()
 
+        // Stop capture/encoders first and join producer threads BEFORE freeing the Rust handle
+        // so no thread can dereference `nativeHandle` during teardown, while keeping Wi-Fi/Wake
+        // locks held until RTSP M5->M8 + MS-MICE STOP_PROJECTION complete cleanly!
         runCatching { audioRecord?.stop() }
-        runCatching { audioThread?.join(300) }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
-        audioThread = null
-
-        runCatching { audioCodec?.stop() }
-        runCatching { audioCodec?.release() }
-        audioCodec = null
-
+        runCatching { mediaCodec?.stop() }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
 
-        runCatching { mediaCodec?.stop() }
-        runCatching { mediaCodec?.release() }
-        mediaCodec = null
+        val at = audioThread
+        audioThread = null
+        if (at != null && at != cur) runCatching { at.join(400) }
 
-        runCatching { inputSurface?.release() }
-        inputSurface = null
+        val wt = workerThread
+        workerThread = null
+        if (wt != null && wt != cur) runCatching { wt.join(400) }
 
-        runCatching { mediaProjection?.stop() }
-        mediaProjection = null
+        if (st != null && st != cur) runCatching { st.join(300) }
 
         val h = nativeHandle
         nativeHandle = 0L
@@ -670,6 +670,24 @@ class CastForegroundService : Service() {
                 }, "corpeti-teardown").start()
             }
         }
+
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+
+        runCatching { audioCodec?.stop() }
+        runCatching { audioCodec?.release() }
+        audioCodec = null
+
+        runCatching { mediaCodec?.release() }
+        mediaCodec = null
+
+        runCatching { inputSurface?.release() }
+        inputSurface = null
+
+        runCatching { mediaProjection?.stop() }
+        mediaProjection = null
+
+        releaseRadioLocks()
 
         if (resetToIdle) {
             _state.value = CastUiState.Idle

@@ -16,7 +16,8 @@ use corpeti_core::{
 };
 use corpeti_mux::{AudioPayload, MpegTsMuxer, PacerConfig, RtpPacerSender};
 use corpeti_wfd::{
-    MiceClient, MiceDiscovery, RtspControlEvent, RtspSourceServer, DEFAULT_WFD_RTSP_PORT,
+    MiceClient, MiceDiscovery, MiceSession, RtspControlEvent, RtspSourceServer,
+    DEFAULT_WFD_RTSP_PORT,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
@@ -115,7 +116,8 @@ impl SourceClockMapper {
             }
         };
         self.last_src_us = valid.then_some(pts_us);
-        let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 1));
+        // Never emit 0.01 ms micro-bursts when SurfaceFlinger/MediaCodec repeats a timestamp.
+        let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 180));
         self.last_pts = Some(pts);
         pts
     }
@@ -128,7 +130,7 @@ fn next_audio_pts(
     remaining: usize,
     offset: u64,
 ) -> Option<u64> {
-    const MAX_SKEW: u64 = 6_300; // 70 ms (absorbs 20-60 ms Android AudioFlinger bursts cleanly)
+    const MAX_SKEW: u64 = 3_150; // 35 ms keeps audio tightly synced without ±70 ms drift swings
     let max_lag = max_lag_below_target(offset, MAX_SKEW);
     let age = (remaining as u64).saturating_mul(step);
     if age > max_lag {
@@ -198,7 +200,7 @@ pub struct AndroidCastSession {
     metrics: Arc<AtomicPipelineMetrics>,
     sampler: Mutex<TelemetrySampler>,
     rtsp_teardown_tx: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
-    mice_stream: Mutex<Option<tokio::net::TcpStream>>,
+    mice_stream: Mutex<Option<MiceSession>>,
     pump_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -308,7 +310,7 @@ impl AndroidCastSession {
                     height,
                     fps,
                     preferred_audio,
-                    19000,
+                    0, // Match Linux: don't advertise an unbound server_port in RTSP M6 SETUP
                     metrics.clone(),
                     Duration::from_secs(20),
                 )
@@ -338,9 +340,10 @@ impl AndroidCastSession {
             neg.sink_rtp_addr,
             None,
             PacerConfig {
-                iframe_pacing_us: 3_500,
-                pframe_pacing_us: 800,
-                enable_qos_dscp: true,
+                iframe_pacing_us: 14_000, // Smoothly spread 100-175 KB phone IDRs (~45-60 Mbps peak)
+                pframe_pacing_us: 6_000,  // Smoothly spread large P-frames
+                max_burst_mbps: 35,       // Avoid overflowing phone/router Wi-Fi TX queues
+                enable_qos_dscp: false,   // Standard WMM AC_BE prevents AP/driver AC_VI burst drops
                 sndbuf_bytes: 4 * 1024 * 1024,
             },
             metrics.clone(),
@@ -761,6 +764,10 @@ impl AndroidCastSession {
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        // Stop the RTP pump thread FIRST so zero stray UDP packets arrive after TEARDOWN.
+        if let Some(handle) = self.pump_thread.lock().take() {
+            let _ = handle.join();
+        }
         let td = self.rtsp_teardown_tx.lock().take();
         let ms = self.mice_stream.lock().take();
         runtime().block_on(async {
@@ -770,13 +777,12 @@ impl AndroidCastSession {
                     let _ = tokio::time::timeout(Duration::from_millis(1600), done_rx).await;
                 }
             }
-            if let Some(stream) = ms {
-                MiceClient::send_stop(stream).await;
+            if let Some(session) = ms {
+                // Match Linux's post-M5 settle window before sending MICE STOP_PROJECTION.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                MiceClient::send_stop(session).await;
             }
         });
-        if let Some(handle) = self.pump_thread.lock().take() {
-            let _ = handle.join();
-        }
     }
 }
 
