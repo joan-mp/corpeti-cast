@@ -21,11 +21,13 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import android.view.Surface
@@ -102,6 +104,8 @@ class CastForegroundService : Service() {
     private var mediaCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var audioRecord: AudioRecord? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private var workerThread: Thread? = null
     private var audioThread: Thread? = null
@@ -119,8 +123,12 @@ class CastForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopCasting(resetToIdle = true)
-                stopSelf()
+                // Run synchronous RTSP M8 + MS-MICE teardown off the main thread BEFORE stopSelf()
+                // so the TV cleanly reopens port 7250 for immediate reconnections!
+                Thread({
+                    stopCasting(resetToIdle = true, waitForTeardown = true)
+                    mainHandler.post { stopSelf() }
+                }, "corpeti-stop").start()
                 return START_NOT_STICKY
             }
 
@@ -158,7 +166,8 @@ class CastForegroundService : Service() {
                     startForeground(NOTIF_ID, notif)
                 }
 
-                stopCasting(resetToIdle = false)
+                stopCasting(resetToIdle = false, waitForTeardown = true)
+                acquireRadioLocks()
                 startCasting(
                     resultCode = resultCode,
                     resultData = resultData,
@@ -323,8 +332,8 @@ class CastForegroundService : Service() {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L) // 100 ms keepalive on static UI
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L) // 30 Hz smooth keepalive on static UI
                 if (lowLatencyExtras) {
                     setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // Zero reorder delay
@@ -332,9 +341,10 @@ class CastForegroundService : Service() {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                    // CBR avoids 3x VBR scene-cut spikes that saturate phone Wi-Fi TX queues
                     setInteger(
                         MediaFormat.KEY_BITRATE_MODE,
-                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                     )
                     if (!useHevc) {
                         setInteger(
@@ -465,7 +475,9 @@ class CastForegroundService : Service() {
 
             audioThread = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                val chunk = ByteArray(1920) // Exact 10 ms @ 48 kHz stereo S16LE
+                // 20 ms chunks (3840 bytes) match Android AudioFlinger's mixer cadence and halve JNI traffic;
+                // Rust slices them into exact 10 ms (1920 B) WFD LPCM PES packets.
+                val chunk = ByteArray(3840)
                 while (running.get()) {
                     val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_BLOCKING)
                     if (read > 0) {
@@ -531,8 +543,9 @@ class CastForegroundService : Service() {
         stopSelf()
     }
 
-    private fun stopCasting(resetToIdle: Boolean) {
+    private fun stopCasting(resetToIdle: Boolean, waitForTeardown: Boolean = false) {
         running.set(false)
+        releaseRadioLocks()
 
         statsThread?.interrupt()
         statsThread = null
@@ -558,14 +571,43 @@ class CastForegroundService : Service() {
         val h = nativeHandle
         nativeHandle = 0L
         if (h != 0L) {
-            Thread({
+            if (waitForTeardown) {
                 runCatching { CorpetiNative.nativeStopSession(h) }
-            }, "corpeti-teardown").start()
+            } else {
+                Thread({
+                    runCatching { CorpetiNative.nativeStopSession(h) }
+                }, "corpeti-teardown").start()
+            }
         }
 
         if (resetToIdle) {
             _state.value = CastUiState.Idle
         }
+    }
+
+    private fun acquireRadioLocks() {
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            wifiLock = wm.createWifiLock(mode, "CorpetiCast:LowLatencyWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        runCatching {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CorpetiCast:StreamingWake").apply {
+                setReferenceCounted(false)
+                acquire(4 * 60 * 60 * 1000L) // 4h safety timeout
+            }
+        }
+    }
+
+    private fun releaseRadioLocks() {
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
     }
 
     private fun ensureNotificationChannel() {

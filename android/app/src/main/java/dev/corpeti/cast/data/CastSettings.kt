@@ -21,9 +21,9 @@ enum class VideoCodecOption(val label: String, val isHevc: Boolean) {
 
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
-    val latency: LatencyPreset = LatencyPreset.ULTRA_LOW,
+    val latency: LatencyPreset = LatencyPreset.BALANCED,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
-    val bitrateMbps: Int = 18,
+    val bitrateMbps: Int = 12,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
@@ -33,16 +33,16 @@ class CastSettingsStore(context: Context) {
 
     fun load(): CastSettings {
         val resName = prefs.getString("resolution", ResolutionPreset.P1080_60.name)
-        val latName = prefs.getString("latency", LatencyPreset.ULTRA_LOW.name)
+        val latName = prefs.getString("latency", LatencyPreset.BALANCED.name)
         val codecName = prefs.getString("codec", VideoCodecOption.H264.name)
         return CastSettings(
             resolution = ResolutionPreset.entries.firstOrNull { it.name == resName }
                 ?: ResolutionPreset.P1080_60,
             latency = LatencyPreset.entries.firstOrNull { it.name == latName }
-                ?: LatencyPreset.ULTRA_LOW,
+                ?: LatencyPreset.BALANCED,
             videoCodec = VideoCodecOption.entries.firstOrNull { it.name == codecName }
                 ?: VideoCodecOption.H264,
-            bitrateMbps = prefs.getInt("bitrate_mbps", 18).coerceIn(6, 30),
+            bitrateMbps = prefs.getInt("bitrate_mbps", 12).coerceIn(6, 30),
             includeAudio = prefs.getBoolean("include_audio", true),
             lastDirectAddress = prefs.getString("last_direct_address", "") ?: "",
         )

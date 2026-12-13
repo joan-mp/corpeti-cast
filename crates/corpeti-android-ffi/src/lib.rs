@@ -40,7 +40,7 @@ pub const EVENT_RESUMED: i32 = 3;
 pub const EVENT_TEARDOWN: i32 = 4;
 
 const MIN_PTS_LEAD_90K: u64 = 450; // 5 ms safety lead above PCR
-const MIN_AUDIO_PLAYOUT_90K: u64 = 4_500; // 50 ms jitter cushion for smooth audio
+const MIN_AUDIO_PLAYOUT_90K: u64 = 7_200; // 80 ms cushion absorbs Android AudioFlinger + Wi-Fi bursts
 
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -127,7 +127,7 @@ fn next_audio_pts(
     remaining: usize,
     offset: u64,
 ) -> Option<u64> {
-    const MAX_SKEW: u64 = 4_050; // 45 ms
+    const MAX_SKEW: u64 = 6_300; // 70 ms (absorbs 20-60 ms Android AudioFlinger bursts cleanly)
     let max_lag = max_lag_below_target(offset, MAX_SKEW);
     let age = (remaining as u64).saturating_mul(step);
     if age > max_lag {
@@ -189,11 +189,12 @@ pub struct AndroidCastSession {
     paused_flag: Arc<AtomicBool>,
     ended_flag: Arc<AtomicBool>,
     idr_pending: Arc<AtomicBool>,
+    await_idr_flag: Arc<AtomicBool>,
     event_state: Arc<AtomicU32>,
     error_slot: Arc<Mutex<Option<String>>>,
     metrics: Arc<AtomicPipelineMetrics>,
     sampler: Mutex<TelemetrySampler>,
-    rtsp_teardown_tx: tokio::sync::mpsc::Sender<()>,
+    rtsp_teardown_tx: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     mice_stream: Mutex<Option<tokio::net::TcpStream>>,
     pump_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -249,7 +250,50 @@ impl AndroidCastSession {
             let rtsp_port = rtsp_server.local_addr().port();
             rtsp_server.set_sink_latency_mode(cfg.sink_latency_mode.wfd_value());
 
-            let stream = MiceClient::send_source_ready(mice_addr, friendly, rtsp_port).await?;
+            // Retry briefly on ECONNREFUSED (os error 111): LG/Samsung TVs often close port 7250
+            // for 1-4 seconds while tearing down a previous Screen Share session before reopening it.
+            let backoffs_ms = [500u64, 800, 1000, 1200];
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut connected_stream = None;
+            for attempt in 0..=backoffs_ms.len() {
+                match MiceClient::send_source_ready(mice_addr, friendly, rtsp_port).await {
+                    Ok(s) => {
+                        connected_stream = Some(s);
+                        break;
+                    }
+                    Err(e) => {
+                        let is_refused = e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::ConnectionRefused)
+                        });
+                        if is_refused && attempt < backoffs_ms.len() {
+                            warn!(
+                                "MS-MICE connect to {} refused (attempt {}/{}) -> retrying in {} ms",
+                                mice_addr,
+                                attempt + 1,
+                                backoffs_ms.len() + 1,
+                                backoffs_ms[attempt]
+                            );
+                            tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+                            last_err = Some(e);
+                            continue;
+                        }
+                        if is_refused {
+                            return Err(anyhow::anyhow!(
+                                "TV refused connection on {}:{} — wait a few seconds or make sure the TV is awake and Screen Share is enabled",
+                                ip,
+                                mice_port
+                            ));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let stream = connected_stream.ok_or_else(|| {
+                last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to connect to {}", mice_addr))
+            })?;
+
             let active = rtsp_server
                 .accept_and_negotiate(
                     width,
@@ -283,31 +327,34 @@ impl AndroidCastSession {
             neg.sink_rtp_addr,
             None,
             PacerConfig {
-                iframe_pacing_us: 2_000,
-                pframe_pacing_us: 400,
+                iframe_pacing_us: 3_500,
+                pframe_pacing_us: 800,
                 enable_qos_dscp: true,
                 sndbuf_bytes: 4 * 1024 * 1024,
             },
             metrics.clone(),
         )?;
 
-        let (video_tx, video_rx) = bounded::<VideoPacket>(4);
+        let (video_tx, video_rx) = bounded::<VideoPacket>(8);
         let video_rx_for_drop = video_rx.clone();
-        let (audio_tx, audio_rx) = bounded::<AudioPacket>(32);
+        let (audio_tx, audio_rx) = bounded::<AudioPacket>(64);
         let audio_rx_for_drop = audio_rx.clone();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let ended_flag = Arc::new(AtomicBool::new(false));
         let idr_pending = Arc::new(AtomicBool::new(false));
+        let await_idr_flag = Arc::new(AtomicBool::new(true));
         let event_state = Arc::new(AtomicU32::new(EVENT_NONE as u32));
         let error_slot = Arc::new(Mutex::new(None));
 
         // Forward RTSP control events (M13 IDR, PAUSE, PLAY, TEARDOWN) into lock-free flags.
-        let (teardown_tx, mut teardown_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let (teardown_tx, mut teardown_rx) =
+            tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
         let ev_paused = paused_flag.clone();
         let ev_ended = ended_flag.clone();
         let ev_idr = idr_pending.clone();
+        let ev_await_idr = await_idr_flag.clone();
         let ev_code = event_state.clone();
         let ev_stop = stop_flag.clone();
         let ev_err = error_slot.clone();
@@ -315,8 +362,13 @@ impl AndroidCastSession {
         runtime().spawn(async move {
             loop {
                 tokio::select! {
-                    _ = teardown_rx.recv() => {
+                    res = &mut teardown_rx => {
                         active_rtsp.request_teardown().await;
+                        // Give RTSP writer task a brief moment to flush M8 TEARDOWN over TCP
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if let Ok(done_tx) = res {
+                            let _ = done_tx.send(());
+                        }
                         break;
                     }
                     ev = active_rtsp.events_rx.recv() => {
@@ -330,6 +382,7 @@ impl AndroidCastSession {
                             }
                             Some(RtspControlEvent::Resumed) => {
                                 ev_paused.store(false, Ordering::Release);
+                                ev_await_idr.store(true, Ordering::Release);
                                 ev_idr.store(true, Ordering::Release);
                                 ev_code.store(EVENT_RESUMED as u32, Ordering::Release);
                             }
@@ -363,6 +416,7 @@ impl AndroidCastSession {
         let pump_stop = stop_flag.clone();
         let pump_paused = paused_flag.clone();
         let pump_ended = ended_flag.clone();
+        let pump_await_idr = await_idr_flag.clone();
         let pump_err = error_slot.clone();
         let pump_metrics = metrics.clone();
 
@@ -377,7 +431,6 @@ impl AndroidCastSession {
                 let session_epoch = Instant::now();
                 let mut src_clock = SourceClockMapper::default();
                 let mut audio_pts_cursor: Option<u64> = None;
-                let mut await_idr = true;
 
                 let now_90k = || -> u64 {
                     (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
@@ -452,7 +505,7 @@ impl AndroidCastSession {
                             let q_us = vframe.ready_at.elapsed().as_micros() as u64;
                             pump_metrics.last_queue_age_us.store(q_us, Ordering::Relaxed);
 
-                            if await_idr && !vframe.is_keyframe {
+                            if pump_await_idr.load(Ordering::Acquire) && !vframe.is_keyframe {
                                 pump_metrics.record_video_drop();
                                 continue;
                             }
@@ -469,9 +522,9 @@ impl AndroidCastSession {
                                 .last_mux_latency_us
                                 .store(m0.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-                            if await_idr {
+                            if pump_await_idr.load(Ordering::Acquire) {
                                 if info.is_idr && info.has_sps && info.has_pps {
-                                    await_idr = false;
+                                    pump_await_idr.store(false, Ordering::Release);
                                 } else {
                                     pump_metrics.record_video_drop();
                                     continue;
@@ -525,6 +578,7 @@ impl AndroidCastSession {
             paused_flag,
             ended_flag,
             idr_pending,
+            await_idr_flag,
             event_state,
             error_slot,
             metrics,
@@ -533,7 +587,7 @@ impl AndroidCastSession {
                 true,
                 "Surface",
             )),
-            rtsp_teardown_tx: teardown_tx,
+            rtsp_teardown_tx: Mutex::new(Some(teardown_tx)),
             mice_stream: Mutex::new(Some(mice_stream)),
             pump_thread: Mutex::new(Some(pump_thread)),
         })
@@ -579,8 +633,12 @@ impl AndroidCastSession {
         match self.video_tx.try_send(pkt) {
             Ok(()) => true,
             Err(crossbeam_channel::TrySendError::Full(p)) => {
-                // Drop stale queued frame to keep glass-to-glass latency ultra-low.
+                // Drop oldest frame and request a clean IDR so the H.264 reference chain never corrupts!
                 let _ = self.video_rx_for_drop.try_recv();
+                if !p.is_keyframe {
+                    self.await_idr_flag.store(true, Ordering::Release);
+                    self.idr_pending.store(true, Ordering::Release);
+                }
                 let _ = self.video_tx.try_send(p);
                 true
             }
@@ -639,10 +697,15 @@ impl AndroidCastSession {
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        let td = self.rtsp_teardown_tx.clone();
+        let td = self.rtsp_teardown_tx.lock().take();
         let ms = self.mice_stream.lock().take();
         runtime().block_on(async {
-            let _ = td.send(()).await;
+            if let Some(tx) = td {
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                if tx.send(done_tx).is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_millis(400), done_rx).await;
+                }
+            }
             if let Some(stream) = ms {
                 MiceClient::send_stop(stream).await;
             }
