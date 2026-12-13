@@ -764,23 +764,24 @@ impl AndroidCastSession {
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        // Stop the RTP pump thread FIRST so zero stray UDP packets arrive after TEARDOWN.
+        // Stop the RTP pump thread FIRST so zero stray UDP packets arrive after teardown.
         if let Some(handle) = self.pump_thread.lock().take() {
             let _ = handle.join();
         }
         let td = self.rtsp_teardown_tx.lock().take();
         let ms = self.mice_stream.lock().take();
         runtime().block_on(async {
+            // Match Linux `corpeti-castd`'s proven-clean LG webOS teardown order:
+            // send MS-MICE STOP_PROJECTION + FIN FIRST while the session is still alive,
+            // then immediately send RTSP M5 TEARDOWN -> M8 200 OK.
+            if let Some(session) = ms {
+                MiceClient::send_stop(session).await;
+            }
             if let Some(tx) = td {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 if tx.send(done_tx).is_ok() {
                     let _ = tokio::time::timeout(Duration::from_millis(1600), done_rx).await;
                 }
-            }
-            if let Some(session) = ms {
-                // Match Linux's post-M5 settle window before sending MICE STOP_PROJECTION.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                MiceClient::send_stop(session).await;
             }
         });
     }
