@@ -1,0 +1,65 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main, master, "feat/android*"]
+    paths:
+      - "android/**"
+      - "crates/corpeti-core/**"
+      - "crates/corpeti-mux/**"
+      - "crates/corpeti-wfd/**"
+      - "crates/corpeti-android-ffi/**"
+      - "scripts/build-android-rust.sh"
+      - ".github/workflows/android-ci.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - "crates/corpeti-core/**"
+      - "crates/corpeti-mux/**"
+      - "crates/corpeti-wfd/**"
+      - "crates/corpeti-android-ffi/**"
+      - "scripts/build-android-rust.sh"
+      - ".github/workflows/android-ci.yml"
+
+jobs:
+  build-android-apk:
+    name: Build Android APK (arm64-v8a + x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-compile Rust JNI libraries
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: ./scripts/build-android-rust.sh arm64-v8a x86_64
+
+      - name: Build Android Debug & Release APKs
+        working-directory: android
+        run: ./gradlew assembleDebug assembleRelease
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpeti-cast-android-apk
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk

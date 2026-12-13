@@ -1,0 +1,986 @@
+//! Android JNI bridge exposing Corpeti Cast's ultra-low-latency Rust WFD/MICE + MPEG-TS/RTP
+//! streaming engine (`corpeti-core`, `corpeti-wfd`, `corpeti-mux`) to Kotlin.
+//!
+//! All latency optimizations from the Linux caster carry over identically:
+//! - MS-MICE LAN signaling (TCP 7250) + full WFD R1/R2 RTSP M1–M16 + MS-WFDPE low-latency request
+//! - H.264 SPS `DPB=1` / `max_num_reorder_frames=0` patching inside `MpegTsMuxer`
+//! - Pure-Rust microsecond smooth RTP pacer with DSCP AF41 WMM Video QoS + 4 MB `SO_SNDBUF`
+//! - 0 ms WFD LPCM 48 kHz stereo audio interleaved mid-burst during IDR keyframes
+//! - Strict monotonic 90 kHz PCR/PTS clock with 20 ms default video playout & 50 ms audio cushion
+//! - Instant RTSP M13 IDR keyframe request forwarding to Android `MediaCodec`
+
+use anyhow::{Context, Result};
+use corpeti_core::{
+    AtomicPipelineMetrics, AudioCodec, CastSessionConfig, SinkLatencyMode, TelemetrySampler,
+    TelemetrySnapshot,
+};
+use corpeti_mux::{AudioPayload, MpegTsMuxer, PacerConfig, RtpPacerSender};
+use corpeti_wfd::{
+    MiceClient, MiceDiscovery, RtspControlEvent, RtspSourceServer, DEFAULT_WFD_RTSP_PORT,
+};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::JNIEnv;
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tracing::{info, warn};
+
+/// Event codes polled by Android's Kotlin service via `nativePollEvent`.
+pub const EVENT_NONE: i32 = 0;
+pub const EVENT_IDR_REQUESTED: i32 = 1;
+pub const EVENT_PAUSED: i32 = 2;
+pub const EVENT_RESUMED: i32 = 3;
+pub const EVENT_TEARDOWN: i32 = 4;
+
+const MIN_PTS_LEAD_90K: u64 = 450; // 5 ms safety lead above PCR
+const MIN_AUDIO_PLAYOUT_90K: u64 = 4_500; // 50 ms jitter cushion for smooth audio
+
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<String> {
+    LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    *last_error_slot().lock() = msg.into();
+}
+
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("corpeti-rt")
+            .build()
+            .expect("create tokio runtime")
+    })
+}
+
+struct VideoPacket {
+    data: Vec<u8>,
+    pts_us: u64,
+    is_keyframe: bool,
+    ready_at: Instant,
+}
+
+struct AudioPacket {
+    data: Vec<u8>,
+    samples_per_channel: u32,
+}
+
+impl AudioPacket {
+    fn duration_90k(&self) -> u64 {
+        (self.samples_per_channel as u64 * 90_000) / 48_000
+    }
+}
+
+#[derive(Default)]
+struct SourceClockMapper {
+    anchor: Option<(u64, u64)>,
+    last_src_us: Option<u64>,
+    last_pts: Option<u64>,
+}
+
+fn max_lag_below_target(offset: u64, cap: u64) -> u64 {
+    cap.min(offset.saturating_sub(MIN_PTS_LEAD_90K))
+}
+
+impl SourceClockMapper {
+    fn map_video_pts(&mut self, pts_us: u64, pcr: u64, offset: u64) -> u64 {
+        const MAX_SKEW: u64 = 1_800; // 20 ms at 90 kHz
+        let target = pcr + offset;
+        let valid = pts_us > 0;
+        let candidate = match (self.anchor, self.last_src_us) {
+            (Some((base_us, base_pts)), Some(prev)) if valid && pts_us > prev => {
+                let elapsed = (pts_us - base_us) as u128 * 90_000 / 1_000_000;
+                Some(base_pts + elapsed as u64)
+            }
+            _ => None,
+        };
+        let max_lag = max_lag_below_target(offset, MAX_SKEW);
+        let pts = match candidate {
+            Some(pts) if pts <= target + MAX_SKEW && pts + max_lag >= target => pts,
+            _ => {
+                self.anchor = valid.then_some((pts_us, target));
+                target
+            }
+        };
+        self.last_src_us = valid.then_some(pts_us);
+        let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 1));
+        self.last_pts = Some(pts);
+        pts
+    }
+}
+
+fn next_audio_pts(
+    cursor: &mut Option<u64>,
+    target: u64,
+    step: u64,
+    remaining: usize,
+    offset: u64,
+) -> Option<u64> {
+    const MAX_SKEW: u64 = 4_050; // 45 ms
+    let max_lag = max_lag_below_target(offset, MAX_SKEW);
+    let age = (remaining as u64).saturating_mul(step);
+    if age > max_lag {
+        return None;
+    }
+    let aligned = target.saturating_sub(age);
+    let next = cursor.unwrap_or(aligned);
+    if next > target + MAX_SKEW {
+        return None;
+    }
+    let pts = if next + max_lag < target { aligned } else { next };
+    *cursor = Some(pts + step);
+    Some(pts)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NegotiatedInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub sink_rtp_addr: String,
+    pub sink_latency_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionStats {
+    pub active: bool,
+    pub paused: bool,
+    pub fps: f64,
+    pub video_bitrate_kbps: f64,
+    pub audio_bitrate_kbps: f64,
+    pub pace_latency_us: u64,
+    pub m13_idr_requests: u64,
+    pub socket_eagain_events: u64,
+    pub uptime_secs: f64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DiscoveredMiceDevice {
+    id: String,
+    name: String,
+    ip: String,
+    port: u16,
+}
+
+/// Live Android Miracast session managed in Rust.
+pub struct AndroidCastSession {
+    pub negotiated: NegotiatedInfo,
+    video_tx: Sender<VideoPacket>,
+    video_rx_for_drop: Receiver<VideoPacket>,
+    audio_tx: Sender<AudioPacket>,
+    audio_rx_for_drop: Receiver<AudioPacket>,
+    lpcm_accum: Mutex<Vec<u8>>,
+    codec_config: Mutex<Vec<u8>>,
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    ended_flag: Arc<AtomicBool>,
+    idr_pending: Arc<AtomicBool>,
+    event_state: Arc<AtomicU32>,
+    error_slot: Arc<Mutex<Option<String>>>,
+    metrics: Arc<AtomicPipelineMetrics>,
+    sampler: Mutex<TelemetrySampler>,
+    rtsp_teardown_tx: tokio::sync::mpsc::Sender<()>,
+    mice_stream: Mutex<Option<tokio::net::TcpStream>>,
+    pump_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AndroidCastSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        target_ip: &str,
+        mice_port: u16,
+        source_device_name: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        video_hevc: bool,
+        bitrate_kbps: u32,
+        playout_delay_ms: u32,
+        sink_latency_mode: &str,
+        audio_enabled: bool,
+    ) -> Result<Self> {
+        let ip: IpAddr = target_ip
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid target IP '{}'", target_ip))?;
+        let mice_addr = SocketAddr::new(ip, mice_port);
+
+        let mut cfg = CastSessionConfig::default();
+        cfg.playout_delay_ms = playout_delay_ms;
+        cfg.sink_latency_mode =
+            SinkLatencyMode::parse(sink_latency_mode).unwrap_or(SinkLatencyMode::Low);
+        let playout_offset_90k = cfg.playout_offset_90k();
+
+        let metrics = AtomicPipelineMetrics::new_shared(bitrate_kbps);
+        let preferred_audio = AudioCodec::Lpcm48k;
+        let friendly = if source_device_name.trim().is_empty() {
+            "Corpeti Cast Android"
+        } else {
+            source_device_name.trim()
+        };
+
+        let (mice_stream, mut active_rtsp) = runtime().block_on(async {
+            let mut rtsp_server = match RtspSourceServer::bind(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                DEFAULT_WFD_RTSP_PORT,
+            ))
+            .await
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    RtspSourceServer::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                        .await?
+                }
+            };
+            let rtsp_port = rtsp_server.local_addr().port();
+            rtsp_server.set_sink_latency_mode(cfg.sink_latency_mode.wfd_value());
+
+            let stream = MiceClient::send_source_ready(mice_addr, friendly, rtsp_port).await?;
+            let active = rtsp_server
+                .accept_and_negotiate(
+                    width,
+                    height,
+                    fps,
+                    preferred_audio,
+                    19000,
+                    metrics.clone(),
+                    Duration::from_secs(20),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>((stream, active))
+        })?;
+
+        let neg = active_rtsp.negotiated.clone();
+        let negotiated = NegotiatedInfo {
+            width: neg.video.width,
+            height: neg.video.height,
+            fps: neg.video.fps,
+            video_codec: if video_hevc { "hevc".into() } else { "h264".into() },
+            audio_codec: if audio_enabled {
+                neg.audio.codec.to_string()
+            } else {
+                "none".into()
+            },
+            sink_rtp_addr: neg.sink_rtp_addr.to_string(),
+            sink_latency_mode: neg.sink_latency_mode.map(|s| s.to_string()),
+        };
+
+        let mut rtp_sender = RtpPacerSender::connect(
+            neg.sink_rtp_addr,
+            None,
+            PacerConfig {
+                iframe_pacing_us: 2_000,
+                pframe_pacing_us: 400,
+                enable_qos_dscp: true,
+                sndbuf_bytes: 4 * 1024 * 1024,
+            },
+            metrics.clone(),
+        )?;
+
+        let (video_tx, video_rx) = bounded::<VideoPacket>(4);
+        let video_rx_for_drop = video_rx.clone();
+        let (audio_tx, audio_rx) = bounded::<AudioPacket>(32);
+        let audio_rx_for_drop = audio_rx.clone();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let ended_flag = Arc::new(AtomicBool::new(false));
+        let idr_pending = Arc::new(AtomicBool::new(false));
+        let event_state = Arc::new(AtomicU32::new(EVENT_NONE as u32));
+        let error_slot = Arc::new(Mutex::new(None));
+
+        // Forward RTSP control events (M13 IDR, PAUSE, PLAY, TEARDOWN) into lock-free flags.
+        let (teardown_tx, mut teardown_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let ev_paused = paused_flag.clone();
+        let ev_ended = ended_flag.clone();
+        let ev_idr = idr_pending.clone();
+        let ev_code = event_state.clone();
+        let ev_stop = stop_flag.clone();
+        let ev_err = error_slot.clone();
+
+        runtime().spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = teardown_rx.recv() => {
+                        active_rtsp.request_teardown().await;
+                        break;
+                    }
+                    ev = active_rtsp.events_rx.recv() => {
+                        match ev {
+                            Some(RtspControlEvent::IdrRequested) => {
+                                ev_idr.store(true, Ordering::Release);
+                            }
+                            Some(RtspControlEvent::Paused) => {
+                                ev_paused.store(true, Ordering::Release);
+                                ev_code.store(EVENT_PAUSED as u32, Ordering::Release);
+                            }
+                            Some(RtspControlEvent::Resumed) => {
+                                ev_paused.store(false, Ordering::Release);
+                                ev_idr.store(true, Ordering::Release);
+                                ev_code.store(EVENT_RESUMED as u32, Ordering::Release);
+                            }
+                            Some(RtspControlEvent::Teardown { reason }) => {
+                                info!("Android RTSP teardown: {}", reason);
+                                if !ev_stop.load(Ordering::Relaxed) {
+                                    *ev_err.lock() = Some(reason);
+                                }
+                                ev_ended.store(true, Ordering::Release);
+                                ev_stop.store(true, Ordering::Release);
+                                ev_code.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                                break;
+                            }
+                            None => {
+                                ev_ended.store(true, Ordering::Release);
+                                ev_stop.store(true, Ordering::Release);
+                                ev_code.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let neg_audio = if audio_enabled {
+            Some(neg.audio.codec)
+        } else {
+            None
+        };
+        let pump_stop = stop_flag.clone();
+        let pump_paused = paused_flag.clone();
+        let pump_ended = ended_flag.clone();
+        let pump_err = error_slot.clone();
+        let pump_metrics = metrics.clone();
+
+        let pump_thread = std::thread::Builder::new()
+            .name("corpeti-android-pump".into())
+            .spawn(move || {
+                let mut muxer = MpegTsMuxer::new_with_video_codec(video_hevc, neg_audio);
+                let mut ts_buf = Vec::with_capacity(256 * 1024);
+                let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
+                let mut pcr_ts_buf = Vec::with_capacity(1024);
+
+                let session_epoch = Instant::now();
+                let mut src_clock = SourceClockMapper::default();
+                let mut audio_pts_cursor: Option<u64> = None;
+                let mut await_idr = true;
+
+                let now_90k = || -> u64 {
+                    (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
+                };
+                let audio_offset_90k = playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K);
+
+                let drain_audio = |muxer: &mut MpegTsMuxer,
+                                   rtp: &mut RtpPacerSender,
+                                   audio_ts_buf: &mut Vec<u8>,
+                                   audio_pts_cursor: &mut Option<u64>,
+                                   mute: bool|
+                 -> Result<()> {
+                    while let Ok(aframe) = audio_rx.try_recv() {
+                        if mute || neg_audio.is_none() {
+                            continue;
+                        }
+                        let pcr = now_90k();
+                        let target_pts = pcr.wrapping_add(audio_offset_90k);
+                        let step_90k = aframe.duration_90k().max(150);
+                        let Some(apts) = next_audio_pts(
+                            audio_pts_cursor,
+                            target_pts,
+                            step_90k,
+                            audio_rx.len(),
+                            audio_offset_90k,
+                        ) else {
+                            continue;
+                        };
+                        audio_ts_buf.clear();
+                        muxer.mux_audio_with_pcr(
+                            AudioPayload::Lpcm48kS16Le(&aframe.data),
+                            apts,
+                            pcr,
+                            audio_ts_buf,
+                        );
+                        pump_metrics.record_audio_frame(aframe.data.len());
+                        rtp.send_ts_immediate(audio_ts_buf, pcr as u32)?;
+                    }
+                    Ok(())
+                };
+
+                while !pump_stop.load(Ordering::Relaxed) {
+                    let is_paused = pump_paused.load(Ordering::Relaxed);
+
+                    if let Err(e) = drain_audio(
+                        &mut muxer,
+                        &mut rtp_sender,
+                        &mut audio_ts_buf,
+                        &mut audio_pts_cursor,
+                        is_paused,
+                    ) {
+                        warn!("Android RTP audio send error: {:#}", e);
+                        *pump_err.lock() = Some(format!("RTP audio send error: {:#}", e));
+                        break;
+                    }
+
+                    let pcr_hb = now_90k();
+                    pcr_ts_buf.clear();
+                    if muxer.emit_pcr_heartbeat(pcr_hb, &mut pcr_ts_buf) {
+                        if let Err(e) = rtp_sender.send_ts_immediate(&pcr_ts_buf, pcr_hb as u32) {
+                            warn!("Android RTP PCR send error: {:#}", e);
+                            *pump_err.lock() = Some(format!("RTP PCR send error: {:#}", e));
+                            break;
+                        }
+                    }
+
+                    match video_rx.recv_timeout(Duration::from_millis(3)) {
+                        Ok(vframe) => {
+                            if is_paused {
+                                continue;
+                            }
+                            let q_us = vframe.ready_at.elapsed().as_micros() as u64;
+                            pump_metrics.last_queue_age_us.store(q_us, Ordering::Relaxed);
+
+                            if await_idr && !vframe.is_keyframe {
+                                pump_metrics.record_video_drop();
+                                continue;
+                            }
+
+                            let pcr = now_90k();
+                            let vpts =
+                                src_clock.map_video_pts(vframe.pts_us, pcr, playout_offset_90k);
+
+                            ts_buf.clear();
+                            let m0 = Instant::now();
+                            let info =
+                                muxer.mux_video_au_with_pcr(&vframe.data, vpts, pcr, &mut ts_buf);
+                            pump_metrics
+                                .last_mux_latency_us
+                                .store(m0.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+                            if await_idr {
+                                if info.is_idr && info.has_sps && info.has_pps {
+                                    await_idr = false;
+                                } else {
+                                    pump_metrics.record_video_drop();
+                                    continue;
+                                }
+                            }
+
+                            pump_metrics.record_video_frame(vframe.data.len(), 0, info.is_idr);
+
+                            if let Err(e) = rtp_sender.send_ts_burst_interleaved(
+                                &ts_buf,
+                                pcr as u32,
+                                info.is_idr,
+                                |rtp| {
+                                    drain_audio(
+                                        &mut muxer,
+                                        rtp,
+                                        &mut audio_ts_buf,
+                                        &mut audio_pts_cursor,
+                                        false,
+                                    )
+                                },
+                            ) {
+                                warn!("Android RTP video send error: {:#}", e);
+                                *pump_err.lock() = Some(format!("RTP video send error: {:#}", e));
+                                break;
+                            }
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                pump_ended.store(true, Ordering::Release);
+            })
+            .context("spawn android RTP pump thread")?;
+
+        let enc_label = if video_hevc {
+            "Android MediaCodec HEVC"
+        } else {
+            "Android MediaCodec H.264"
+        };
+
+        Ok(Self {
+            negotiated,
+            video_tx,
+            video_rx_for_drop,
+            audio_tx,
+            audio_rx_for_drop,
+            lpcm_accum: Mutex::new(Vec::with_capacity(4096)),
+            codec_config: Mutex::new(Vec::new()),
+            stop_flag,
+            paused_flag,
+            ended_flag,
+            idr_pending,
+            event_state,
+            error_slot,
+            metrics,
+            sampler: Mutex::new(TelemetrySampler::new_with_memory_path(
+                enc_label,
+                true,
+                "Surface",
+            )),
+            rtsp_teardown_tx: teardown_tx,
+            mice_stream: Mutex::new(Some(mice_stream)),
+            pump_thread: Mutex::new(Some(pump_thread)),
+        })
+    }
+
+    pub fn push_video_au(
+        &self,
+        bytes: &[u8],
+        pts_us: u64,
+        is_keyframe: bool,
+        is_codec_config: bool,
+    ) -> bool {
+        if self.stop_flag.load(Ordering::Relaxed) || bytes.is_empty() {
+            return false;
+        }
+        if is_codec_config {
+            let mut cfg = self.codec_config.lock();
+            cfg.clear();
+            cfg.extend_from_slice(bytes);
+            return true;
+        }
+
+        let payload = if is_keyframe {
+            let cfg = self.codec_config.lock();
+            if !cfg.is_empty() {
+                let mut combined = Vec::with_capacity(cfg.len() + bytes.len());
+                combined.extend_from_slice(&cfg);
+                combined.extend_from_slice(bytes);
+                combined
+            } else {
+                bytes.to_vec()
+            }
+        } else {
+            bytes.to_vec()
+        };
+
+        let pkt = VideoPacket {
+            data: payload,
+            pts_us,
+            is_keyframe,
+            ready_at: Instant::now(),
+        };
+        match self.video_tx.try_send(pkt) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(p)) => {
+                // Drop stale queued frame to keep glass-to-glass latency ultra-low.
+                let _ = self.video_rx_for_drop.try_recv();
+                let _ = self.video_tx.try_send(p);
+                true
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    pub fn push_audio_pcm(&self, pcm_s16le: &[u8]) -> bool {
+        if self.stop_flag.load(Ordering::Relaxed) || pcm_s16le.is_empty() {
+            return false;
+        }
+        let mut acc = self.lpcm_accum.lock();
+        acc.extend_from_slice(pcm_s16le);
+        // Emit exact 10 ms (1920 bytes = 480 stereo samples = 6 WFD LPCM units) chunks.
+        while acc.len() >= 1920 {
+            let chunk: Vec<u8> = acc.drain(..1920).collect();
+            let apkt = AudioPacket {
+                data: chunk,
+                samples_per_channel: 480,
+            };
+            match self.audio_tx.try_send(apkt) {
+                Ok(()) => {}
+                Err(crossbeam_channel::TrySendError::Full(f)) => {
+                    let _ = self.audio_rx_for_drop.try_recv();
+                    let _ = self.audio_tx.try_send(f);
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
+    }
+
+    pub fn poll_event(&self) -> i32 {
+        if self.idr_pending.swap(false, Ordering::AcqRel) {
+            return EVENT_IDR_REQUESTED;
+        }
+        self.event_state
+            .swap(EVENT_NONE as u32, Ordering::AcqRel) as i32
+    }
+
+    pub fn stats(&self) -> SessionStats {
+        let snap: TelemetrySnapshot = self.sampler.lock().sample(&self.metrics);
+        SessionStats {
+            active: !self.ended_flag.load(Ordering::Acquire),
+            paused: self.paused_flag.load(Ordering::Relaxed),
+            fps: snap.video_fps,
+            video_bitrate_kbps: snap.video_bitrate_kbps,
+            audio_bitrate_kbps: snap.audio_bitrate_kbps,
+            pace_latency_us: snap.pace_latency_us,
+            m13_idr_requests: snap.m13_idr_requests,
+            socket_eagain_events: snap.socket_eagain_events,
+            uptime_secs: snap.uptime_secs,
+            error: self.error_slot.lock().clone(),
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let td = self.rtsp_teardown_tx.clone();
+        let ms = self.mice_stream.lock().take();
+        runtime().block_on(async {
+            let _ = td.send(()).await;
+            if let Some(stream) = ms {
+                MiceClient::send_stop(stream).await;
+            }
+        });
+        if let Some(handle) = self.pump_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AndroidCastSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn jstr_to_string(env: &mut JNIEnv, s: JString) -> Result<String> {
+    let java_str = env.get_string(&s).context("read JNI string")?;
+    Ok(java_str.into())
+}
+
+fn string_to_jstr(env: &mut JNIEnv, s: &str) -> jstring {
+    match env.new_string(s) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+// ============================================================================
+// JNI Entry Points (`dev.corpeti.cast.nativebridge.CorpetiNative`)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeStartSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    target_ip: JString,
+    mice_port: jint,
+    device_name: JString,
+    width: jint,
+    height: jint,
+    fps: jint,
+    video_hevc: jboolean,
+    bitrate_kbps: jint,
+    playout_delay_ms: jint,
+    sink_latency_mode: JString,
+    audio_enabled: jboolean,
+) -> jlong {
+    let res = (|| -> Result<Box<AndroidCastSession>> {
+        let ip = jstr_to_string(&mut env, target_ip)?;
+        let name = jstr_to_string(&mut env, device_name)?;
+        let lat_mode = jstr_to_string(&mut env, sink_latency_mode)?;
+        let session = AndroidCastSession::start(
+            &ip,
+            mice_port.clamp(1, 65535) as u16,
+            &name,
+            width.max(320) as u32,
+            height.max(240) as u32,
+            fps.clamp(15, 60) as u32,
+            video_hevc != 0,
+            bitrate_kbps.clamp(2_000, 40_000) as u32,
+            playout_delay_ms.clamp(20, 500) as u32,
+            &lat_mode,
+            audio_enabled != 0,
+        )?;
+        Ok(Box::new(session))
+    })();
+
+    match res {
+        Ok(boxed) => {
+            set_last_error("");
+            Box::into_raw(boxed) as jlong
+        }
+        Err(e) => {
+            set_last_error(format!("{:#}", e));
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeGetLastError(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let msg = last_error_slot().lock().clone();
+    string_to_jstr(&mut env, &msg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeGetNegotiatedJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return string_to_jstr(&mut env, "{}");
+    }
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    let json = serde_json::to_string(&session.negotiated).unwrap_or_else(|_| "{}".into());
+    string_to_jstr(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushVideoDirect(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+    pts_us: jlong,
+    is_keyframe: jboolean,
+    is_codec_config: jboolean,
+) -> jboolean {
+    if handle == 0 || length <= 0 || offset < 0 {
+        return JNI_FALSE;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&buffer) else {
+        return JNI_FALSE;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&buffer) else {
+        return JNI_FALSE;
+    };
+    let start = offset as usize;
+    let len = length as usize;
+    if start.saturating_add(len) > cap {
+        return JNI_FALSE;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_video_au(
+        slice,
+        pts_us.max(0) as u64,
+        is_keyframe != 0,
+        is_codec_config != 0,
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushVideoBytes(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    data: JByteArray,
+    length: jint,
+    pts_us: jlong,
+    is_keyframe: jboolean,
+    is_codec_config: jboolean,
+) -> jboolean {
+    if handle == 0 || length <= 0 {
+        return JNI_FALSE;
+    }
+    let Ok(bytes) = env.convert_byte_array(&data) else {
+        return JNI_FALSE;
+    };
+    let len = (length as usize).min(bytes.len());
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_video_au(
+        &bytes[..len],
+        pts_us.max(0) as u64,
+        is_keyframe != 0,
+        is_codec_config != 0,
+    ) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushAudioPcm(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pcm: JByteArray,
+    length: jint,
+) -> jboolean {
+    if handle == 0 || length <= 0 {
+        return JNI_FALSE;
+    }
+    let Ok(bytes) = env.convert_byte_array(&pcm) else {
+        return JNI_FALSE;
+    };
+    let len = (length as usize).min(bytes.len());
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_audio_pcm(&bytes[..len]) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePollEvent(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    if handle == 0 {
+        return EVENT_TEARDOWN;
+    }
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    session.poll_event()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeGetStatsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return string_to_jstr(&mut env, "{}");
+    }
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    let json = serde_json::to_string(&session.stats()).unwrap_or_else(|_| "{}".into());
+    string_to_jstr(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeStopSession(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle == 0 {
+        return;
+    }
+    let boxed = unsafe { Box::from_raw(handle as *mut AndroidCastSession) };
+    boxed.stop();
+    drop(boxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeScanMiceJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    timeout_ms: jint,
+) -> jstring {
+    let dur = Duration::from_millis(timeout_ms.clamp(1000, 10000) as u64);
+    let found = runtime()
+        .block_on(MiceDiscovery::scan_mdns(dur))
+        .unwrap_or_default();
+    let list: Vec<DiscoveredMiceDevice> = found
+        .into_iter()
+        .filter_map(|d| {
+            let ip = d.ip?.to_string();
+            Some(DiscoveredMiceDevice {
+                id: d.id,
+                name: d.name,
+                ip,
+                port: d.port,
+            })
+        })
+        .collect();
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    string_to_jstr(&mut env, &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corpeti_sink::{run_sink_simulator, MiracastSinkConfig};
+
+    #[test]
+    fn android_ffi_session_streams_h264_and_lpcm_to_miracast_sink() {
+        let rt = runtime();
+        let sink_stop = Arc::new(AtomicBool::new(false));
+        let sink_stop_w = sink_stop.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let sink_cfg = MiracastSinkConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mice_port: 0,
+            rtp_port: 0,
+            dump_ts_path: None,
+            max_duration: Some(Duration::from_secs(6)),
+            trigger_m13_after: None,
+        };
+        let sink_handle =
+            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+
+        let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
+
+        let session = AndroidCastSession::start(
+            "127.0.0.1",
+            mice_addr.port(),
+            "Pixel Test",
+            1920,
+            1080,
+            60,
+            false,
+            18_000,
+            20,
+            "low",
+            true,
+        )
+        .expect("start android session");
+
+        assert_eq!(session.negotiated.width, 1920);
+        assert_eq!(session.negotiated.height, 1080);
+
+        // Minimal Annex-B SPS + PPS codec config + IDR + P-frames
+        let codec_cfg: &[u8] = &[
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27,
+            0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
+            0x60, 0xC6, 0x58, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0, // PPS
+        ];
+        let idr_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+        let p_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C, 0x41, 0xFF];
+        let pcm_10ms = vec![0u8; 1920];
+
+        assert!(session.push_video_au(codec_cfg, 0, false, true));
+        for i in 0..15u64 {
+            let is_idr = i == 0 || i == 8;
+            let nal = if is_idr { idr_nal } else { p_nal };
+            assert!(session.push_video_au(nal, (i + 1) * 16_667, is_idr, false));
+            assert!(session.push_audio_pcm(&pcm_10ms));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        let stats = session.stats();
+        assert!(stats.active);
+        session.stop();
+        sink_stop.store(true, Ordering::Release);
+
+        let sink_res = rt.block_on(sink_handle).unwrap().expect("sink ran");
+        assert!(sink_res.rtp_packets_received > 0, "sink should receive RTP packets");
+        assert!(sink_res.video_frames_received >= 5, "sink should receive video frames");
+        assert!(sink_res.audio_lpcm_packets >= 5, "sink should receive LPCM packets");
+        assert_eq!(sink_res.ts_cc_errors, 0, "zero MPEG-TS continuity errors");
+        assert!(sink_res.all_idrs_have_sps_pps, "all IDRs must carry SPS+PPS");
+        assert!(sink_res.all_frames_have_aud, "all frames must carry AUD");
+        assert_eq!(sink_res.sps_profile_idc, Some(100), "High profile SPS delivered");
+    }
+}

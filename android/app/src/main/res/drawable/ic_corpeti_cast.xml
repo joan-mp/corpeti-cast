@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Corpeti Cast — System 3 / Variant A (Obsidian & Acid Lime Studio Monitor) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+    <!-- Stand -->
+    <path
+        android:fillColor="#FF2A2A28"
+        android:pathData="M55,90h18v14h-18z" />
+    <path
+        android:fillColor="#FF090909"
+        android:pathData="M44.5,103h39a4.5,4.5 0,0 1,0 9h-39a4.5,4.5 0,0 1,0 -9z" />
+    <path
+        android:fillColor="#FF3D3D39"
+        android:pathData="M44,101h40a4,4 0,0 1,0 8h-40a4,4 0,0 1,0 -8z" />
+    <!-- Chassis shadow & body -->
+    <path
+        android:fillColor="#FF090909"
+        android:pathData="M25,22h78a15,15 0,0 1,15 15v44a15,15 0,0 1,-15 15h-78a15,15 0,0 1,-15 -15v-44a15,15 0,0 1,15 -15z" />
+    <path
+        android:fillColor="#FF1F1F1D"
+        android:strokeColor="#FF3D3D39"
+        android:strokeWidth="2.5"
+        android:pathData="M25,16h78a15,15 0,0 1,15 15v44a15,15 0,0 1,-15 15h-78a15,15 0,0 1,-15 -15v-44a15,15 0,0 1,15 -15z" />
+    <!-- Acid Lime active screen -->
+    <path
+        android:fillColor="#FFD4F238"
+        android:pathData="M28,26h48a8,8 0,0 1,8 8v38a8,8 0,0 1,-8 8h-48a8,8 0,0 1,-8 -8v-38a8,8 0,0 1,8 -8z" />
+    <!-- Sculpted Corpeti 'C' + wireless cast pulse -->
+    <path
+        android:pathData="M60,41 A14,14 0 1,0 60,65"
+        android:strokeColor="#FF161615"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FF161615"
+        android:pathData="M62,48.5a4.5,4.5 0,1 0,0 9a4.5,4.5 0,1 0,0 -9z" />
+    <path
+        android:pathData="M71,46 A10,10 0 0,1 71,60"
+        android:strokeColor="#FF161615"
+        android:strokeWidth="4.5"
+        android:strokeLineCap="round" />
+    <!-- Hardware ventilation grille & Acid Lime status LED -->
+    <path
+        android:fillColor="#FF4B4B46"
+        android:pathData="M94.5,30h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
+    <path
+        android:fillColor="#FF4B4B46"
+        android:pathData="M94.5,40h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
+    <path
+        android:fillColor="#FF4B4B46"
+        android:pathData="M94.5,50h11a2.5,2.5 0,0 1,0 5h-11a2.5,2.5 0,0 1,0 -5z" />
+    <path
+        android:fillColor="#FFD4F238"
+        android:pathData="M100,67a5,5 0,1 0,0 10a5,5 0,1 0,0 -10z" />
+</vector>

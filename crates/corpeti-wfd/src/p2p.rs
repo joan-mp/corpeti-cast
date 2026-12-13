@@ -5,21 +5,36 @@
 //! - Encodes WFA Wi-Fi Display Information Elements (Source + Session Available + Port 7236 + 300 Mbps)
 //! - Scans for Miracast P2P Sinks, parses their WFD IEs, initiates P2P Group Formation, and resolves peer IP!
 
+#[cfg(not(target_os = "android"))]
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(not(target_os = "android"))]
 use corpeti_core::{BoxFuture, CastDevice, CastProtocol, DeviceCapabilities, DiscoveryProvider};
+#[cfg(not(target_os = "android"))]
 use std::collections::HashMap;
+#[cfg(not(target_os = "android"))]
 use std::net::IpAddr;
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
+#[cfg(not(target_os = "android"))]
 use tracing::{debug, info, warn};
+#[cfg(not(target_os = "android"))]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+#[cfg(not(target_os = "android"))]
 use zbus::{Connection, Proxy};
 
+#[cfg(not(target_os = "android"))]
 const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
+#[cfg(not(target_os = "android"))]
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+#[cfg(not(target_os = "android"))]
 const NM_IFACE: &str = "org.freedesktop.NetworkManager";
+#[cfg(not(target_os = "android"))]
 const NM_DEVICE_IFACE: &str = "org.freedesktop.NetworkManager.Device";
+#[cfg(not(target_os = "android"))]
 const NM_P2P_IFACE: &str = "org.freedesktop.NetworkManager.Device.WifiP2P";
+#[cfg(not(target_os = "android"))]
 const NM_PEER_IFACE: &str = "org.freedesktop.NetworkManager.WifiP2PPeer";
+#[cfg(not(target_os = "android"))]
 const NM_DEVICE_TYPE_WIFI_P2P: u32 = 30;
 
 /// WFD Device Type encoded in bits 1..0 of the WFD Device Information field.
@@ -122,6 +137,10 @@ pub fn parse_wfd_ie(raw: &[u8]) -> Option<ParsedWfdIe> {
         max_throughput_mbps,
     })
 }
+
+#[cfg(not(target_os = "android"))]
+mod nm_p2p {
+use super::*;
 
 /// Checks whether NetworkManager exposes a Wi-Fi P2P device on this machine.
 pub async fn detect_wifi_p2p_interface() -> Option<(String, OwnedObjectPath)> {
@@ -380,6 +399,10 @@ async fn read_active_conn_ipv4(conn: &Connection, active_proxy: &Proxy<'_>) -> O
     }
     None
 }
+} // mod nm_p2p
+
+#[cfg(not(target_os = "android"))]
+pub use nm_p2p::{detect_wifi_p2p_interface, WifiP2pDiscovery, WifiP2pSession};
 
 #[cfg(test)]
 mod tests {

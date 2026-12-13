@@ -43,6 +43,7 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
 | **KDE Plasma / Hyprland / Sway** | **Tier 2 (Portal)** | Mirror & Window via XDG Desktop Portal; Extend requires Portal virtual output (`types=4`) |
 | **AMD GPU (VA-API `vah264enc`)** | **Verified** | Zero-copy DMA-BUF 1080p60 tested on Radeon 880M (VCN 4.0) |
 | **Intel GPU (VA-API `vah264enc`)** | **Expected to work** | Uses the same GStreamer VA-API DMA-BUF path — community reports welcome! |
+| **Android 10+ (APK)** | **Preview (`android/`)** | LAN MS-MICE mirror caster sharing the Rust WFD/MPEG-TS/RTP core + zero-copy `MediaCodec` |
 | **NVIDIA GPU (`nvh264enc`)** | **Experimental** | Pipeline implemented, untested on real NVIDIA hardware — testers welcome! |
 | **LG webOS over LAN (MS-MICE)** | **Verified** | Tested on LG OLED65GX6LA (`1080p60` & `720p60` LPCM) |
 | **Wi-Fi Direct P2P (Samsung / Roku / Fire TV / Dongles)** | **Experimental** | NetworkManager P2P + WFD IE implemented, needs real-device testing |

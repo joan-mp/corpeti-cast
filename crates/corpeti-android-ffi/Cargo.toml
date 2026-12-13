@@ -1,0 +1,25 @@
+[package]
+name = "corpeti-android-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "corpeti_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+corpeti-core = { path = "../corpeti-core" }
+corpeti-mux = { path = "../corpeti-mux" }
+corpeti-wfd = { path = "../corpeti-wfd" }
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+jni = "0.21"
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+corpeti-sink = { path = "../corpeti-sink" }

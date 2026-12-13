@@ -8,6 +8,7 @@ members = [
     "crates/corpeti-sink",
     "crates/corpeti-daemon",
     "crates/corpeti-cli",
+    "crates/corpeti-android-ffi",
 ]
 
 [workspace.package]
