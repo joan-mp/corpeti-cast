@@ -742,18 +742,20 @@ fn pipewire_source(
         "video/x-raw,format={BGRx,BGRA,RGBx,RGBA},pixel-aspect-ratio=1/1".to_owned()
     };
     if is_virtual {
-        // RecordVirtual needs size/max rate upstream. Its actual stream is
-        // variable (framerate=0/1), just like RecordMonitor on a physical panel.
+        // RecordVirtual is already created at the exact negotiated WxH and capped at
+        // `max-framerate={fps}/1`. Bypassing `videorate` eliminates its 1-frame (16.7 ms
+        // at 60 Hz) lookahead delay on Extended displays while `keepalive-time=100` keeps
+        // static desktops alive without triggering keepalive frame bursts!
         caps.push_str(&format!(",width={},height={},max-framerate={fps}/1", cfg.width, cfg.height));
+        return format!(
+            "pipewiresrc name=pwsrc {fd_prop}path={node_id} client-name=corpeti-cast \
+             do-timestamp=true provide-clock=false min-buffers=6 keepalive-time=100 resend-last=true ! \
+             {caps} ! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0"
+        );
     }
-    // Feed videorate's one-buffer lookahead even when GNOME reports no damage.
+    // Non-virtual captures (e.g. 120/180 Hz physical monitors in Mirror mode) need
+    // `videorate` to cleanly downsample to the negotiated WFD fps without bursting after idle.
     let keepalive_ms = 1_000u32.div_ceil(fps);
-    // `provide-clock=false`: pipewiresrc is live, so basesrc sleeps until each
-    // buffer's PTS. With the PipeWire graph clock, RecordVirtual connections
-    // intermittently made every frame wait 28-35 ms on average (108 ms max),
-    // starving keepalive to 2-17 fps; likely a skewed first-buffer sync anchor.
-    // On the system clock the wait was 0.1 ms with a steady 30 fps (3/3 fresh
-    // virtual monitors). Mirror waited <1 ms with either clock.
     let rate = raw_frame_rate(fps, dmabuf);
     format!(
         "pipewiresrc name=pwsrc {fd_prop}path={node_id} client-name=corpeti-cast \
@@ -964,13 +966,20 @@ mod tests {
         for dmabuf in [true, false] {
             for virtual_display in [true, false] {
                 let src = pipewire_source(17, None, virtual_display, &cfg, dmabuf);
-                assert!(src.contains("keepalive-time=34"));
                 assert!(src.contains("provide-clock=false"), "capture must not sync to the PipeWire graph clock");
                 assert_eq!(src.contains("max-framerate=30/1"), virtual_display);
-                let (_, after_rate) = src.split_once("videorate ").unwrap();
-                assert!(!after_rate.contains("drop-only=true"));
-                assert!(after_rate.contains(",framerate=30/1 ! queue leaky=downstream"));
-                assert_eq!(after_rate.contains("memory:DMABuf"), dmabuf);
+                assert_eq!(src.contains("memory:DMABuf"), dmabuf);
+                if virtual_display {
+                    assert!(src.contains("keepalive-time=100"));
+                    assert!(!src.contains("videorate "), "virtual display bypasses videorate 1-frame lookahead");
+                    assert!(src.contains("! queue leaky=downstream"));
+                } else {
+                    assert!(src.contains("keepalive-time=34"));
+                    let (_, after_rate) = src.split_once("videorate ").unwrap();
+                    assert!(!after_rate.contains("drop-only=true"));
+                    assert!(after_rate.contains(",framerate=30/1 ! queue leaky=downstream"));
+                    assert_eq!(after_rate.contains("memory:DMABuf"), dmabuf);
+                }
             }
         }
     }
