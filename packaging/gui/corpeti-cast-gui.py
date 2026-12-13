@@ -36,6 +36,12 @@ VIDEO_CODECS = [
     ("H.265 / HEVC (WFD-R2)", "hevc"),
 ]
 
+LATENCY_MODES = [
+    ("Ultra-Low (20 ms)", 20, "low"),
+    ("Balanced (40 ms)", 40, "low"),
+    ("Smooth / Weak Wi-Fi (80 ms)", 80, "normal"),
+]
+
 CUSTOM_CSS = """
 .status-dot-live {
     color: #33d17a;
@@ -141,6 +147,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.preserve_aspect_ratio = True
         self.audio_codec_idx = 0  # lpcm48k
         self.video_codec_idx = 0  # h264
+        self.latency_mode_idx = 0  # Ultra-Low (20 ms)
         self.bitrate_kbps = 18000
         self.wps_pin = ""
 
@@ -406,6 +413,15 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.video_codec_row.set_selected(self.video_codec_idx)
         self.video_codec_row.connect("notify::selected", self._on_video_codec_changed)
         video_group.add(self.video_codec_row)
+
+        self.latency_row = Adw.ComboRow(
+            title="Latency Mode",
+            subtitle="Increase if your TV stutters on congested 2.4 GHz Wi-Fi",
+        )
+        self.latency_row.set_model(Gtk.StringList.new([m[0] for m in LATENCY_MODES]))
+        self.latency_row.set_selected(self.latency_mode_idx)
+        self.latency_row.connect("notify::selected", self._on_latency_mode_changed)
+        video_group.add(self.latency_row)
 
         self.bitrate_row = Adw.ActionRow(
             title="Max Bitrate",
@@ -786,6 +802,10 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         if not self._syncing_widgets:
             self.video_codec_idx = row.get_selected()
 
+    def _on_latency_mode_changed(self, row: Adw.ComboRow, _pspec) -> None:
+        if not self._syncing_widgets:
+            self.latency_mode_idx = row.get_selected()
+
     def _on_bitrate_changed(self, scale: Gtk.Scale) -> None:
         mbps = int(round(scale.get_value()))
         self.bitrate_kbps = mbps * 1000
@@ -867,6 +887,8 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             "prefer_5ghz_p2p": True,
             "wps_pin": self.wps_pin if self.wps_pin else None,
             "synthetic_source": False,
+            "playout_delay_ms": LATENCY_MODES[self.latency_mode_idx][1],
+            "sink_latency_mode": LATENCY_MODES[self.latency_mode_idx][2],
         }
 
     def _connect_selected(self) -> None:

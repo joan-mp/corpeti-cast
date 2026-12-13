@@ -17,7 +17,9 @@ install -m 755 "${BUNDLE_DIR}/bin/corpeti-cast-gui" "${BIN_DIR}/corpeti-cast-gui
 
 install -m 644 "${BUNDLE_DIR}/packaging/corpeti-cast.desktop" "${APP_DIR}/corpeti-cast.desktop"
 install -m 644 "${BUNDLE_DIR}/packaging/corpeti-cast.svg" "${ICON_DIR}/corpeti-cast.svg"
-rm -f "${HOME}/.local/share/icons/hicolor/icon-theme.cache"
+rm -f "${HOME}/.local/share/icons/hicolor/icon-theme.cache" \
+      "${HOME}/.local/share/icons/hicolor"/{64x64,128x128,256x256}/apps/corpeti-cast.png
+touch "${HOME}/.local/share/icons/hicolor" "${APP_DIR}/corpeti-cast.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APP_DIR}" || true
 
 install -m 644 "${BUNDLE_DIR}/packaging/corpeti-castd.service" "${SYSTEMD_DIR}/corpeti-castd.service"
