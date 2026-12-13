@@ -222,6 +222,7 @@ async fn run_end_to_end_live_cast(
             iframe_pacing_us: cfg.iframe_pacing_us,
             pframe_pacing_us: cfg.pframe_pacing_us,
             max_burst_mbps: 120,
+            batch_packets: 1,
             enable_qos_dscp: cfg.enable_qos_dscp,
             sndbuf_bytes: 4 * 1024 * 1024,
         },
@@ -351,8 +352,8 @@ fn verify_ts_and_quality(ts_path: &PathBuf, width: u32, height: u32) -> VisualQu
         .status()
         .is_ok_and(|s| s.success());
 
-    if ref_ok {
-        if let Ok(out) = Command::new("ffmpeg")
+    if ref_ok
+        && let Ok(out) = Command::new("ffmpeg")
             .args([
                 "-hide_banner",
                 "-i",
@@ -369,29 +370,24 @@ fn verify_ts_and_quality(ts_path: &PathBuf, width: u32, height: u32) -> VisualQu
         {
             let stderr = String::from_utf8_lossy(&out.stderr);
             for line in stderr.lines() {
-                if let Some(idx) = line.find("average:") {
-                    if line.contains("PSNR") {
+                if let Some(idx) = line.find("average:")
+                    && line.contains("PSNR") {
                         let rest = &line[idx + 8..];
-                        if let Some(tok) = rest.split_whitespace().next() {
-                            if let Ok(v) = tok.parse::<f64>() {
+                        if let Some(tok) = rest.split_whitespace().next()
+                            && let Ok(v) = tok.parse::<f64>() {
                                 res.psnr_avg_db = Some(v);
                             }
-                        }
                     }
-                }
-                if let Some(idx) = line.find("All:") {
-                    if line.contains("SSIM") {
+                if let Some(idx) = line.find("All:")
+                    && line.contains("SSIM") {
                         let rest = &line[idx + 4..];
-                        if let Some(tok) = rest.split_whitespace().next() {
-                            if let Ok(v) = tok.parse::<f64>() {
+                        if let Some(tok) = rest.split_whitespace().next()
+                            && let Ok(v) = tok.parse::<f64>() {
                                 res.ssim_all = Some(v);
                             }
-                        }
                     }
-                }
             }
         }
-    }
     let _ = std::fs::remove_file(&ref_y4m);
     res
 }

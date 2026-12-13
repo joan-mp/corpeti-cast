@@ -43,6 +43,7 @@ object CorpetiNative {
     const val EVENT_PAUSED = 2
     const val EVENT_RESUMED = 3
     const val EVENT_TEARDOWN = 4
+    const val EVENT_LOCAL_IDR_REQUESTED = 5
 
     init {
         System.loadLibrary("corpeti_android")
@@ -119,6 +120,12 @@ object CorpetiNative {
 
     @JvmStatic
     external fun nativeGetStatsJson(handle: Long): String
+
+    @JvmStatic
+    external fun nativeTeardownNetwork(handle: Long)
+
+    @JvmStatic
+    external fun nativeDestroySession(handle: Long)
 
     @JvmStatic
     external fun nativeStopSession(handle: Long)

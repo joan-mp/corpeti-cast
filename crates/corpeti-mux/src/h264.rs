@@ -21,9 +21,11 @@ pub struct NalUnit<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpsVuiInfo {
     pub profile_idc: u8,
+    pub constraint_flags: u8,
     pub level_idc: u8,
     pub max_num_ref_frames: u32,
     pub vui_present: bool,
+    pub timing_info_present: bool,
     pub bitstream_restriction_flag: bool,
     pub max_num_reorder_frames: Option<u32>,
     pub max_dec_frame_buffering: Option<u32>,
@@ -85,6 +87,7 @@ pub struct H264Normalizer {
     cached_sps: Option<Vec<u8>>,
     cached_pps: Option<Vec<u8>>,
     last_sps_info: Option<SpsVuiInfo>,
+    target_fps: Option<u32>,
     scratch: BytesMut,
 }
 
@@ -100,7 +103,16 @@ impl H264Normalizer {
             cached_sps: None,
             cached_pps: None,
             last_sps_info: None,
+            target_fps: None,
             scratch: BytesMut::with_capacity(256 * 1024),
+        }
+    }
+
+    /// Sets the negotiated stream frame rate so encoders that omit SPS VUI `timing_info`
+    /// (such as Android `c2.google.avc.encoder`) automatically get spec-compliant VUI timing.
+    pub fn set_target_fps(&mut self, fps: u32) {
+        if (15..=120).contains(&fps) {
+            self.target_fps = Some(fps);
         }
     }
 
@@ -121,8 +133,12 @@ impl H264Normalizer {
             match nal.nal_type {
                 NAL_SPS => {
                     info.has_sps = true;
-                    let patched = patch_sps_low_latency_dpb(nal.data);
-                    let effective = patched.as_deref().unwrap_or(nal.data);
+                    let dpb_patched = patch_sps_low_latency_dpb(nal.data);
+                    let after_dpb = dpb_patched.as_deref().unwrap_or(nal.data);
+                    let timing_patched = self
+                        .target_fps
+                        .and_then(|fps| inject_sps_vui_timing_info(after_dpb, fps));
+                    let effective = timing_patched.as_deref().unwrap_or(after_dpb);
                     if self.cached_sps.as_deref() != Some(effective) {
                         self.cached_sps = Some(effective.to_vec());
                         self.last_sps_info = parse_sps_basic(effective);
@@ -149,20 +165,18 @@ impl H264Normalizer {
         self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01, NAL_AUD, aud_byte]);
 
         // 2. If this is an IDR and missing inline SPS/PPS, inject cached ones right after AUD.
-        if info.is_idr && !info.has_sps {
-            if let Some(sps) = &self.cached_sps {
+        if info.is_idr && !info.has_sps
+            && let Some(sps) = &self.cached_sps {
                 self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
                 self.scratch.put_slice(sps);
                 info.has_sps = true;
             }
-        }
-        if info.is_idr && !info.has_pps {
-            if let Some(pps) = &self.cached_pps {
+        if info.is_idr && !info.has_pps
+            && let Some(pps) = &self.cached_pps {
                 self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
                 self.scratch.put_slice(pps);
                 info.has_pps = true;
             }
-        }
 
         // 3. Emit remaining NAL units (skipping duplicate AUDs and replacing inline SPS with
         //    the low-latency DPB-patched cached SPS when available!).
@@ -171,12 +185,11 @@ impl H264Normalizer {
                 continue;
             }
             self.scratch.put_slice(&[0x00, 0x00, 0x00, 0x01]);
-            if nal.nal_type == NAL_SPS {
-                if let Some(ref sps) = self.cached_sps {
+            if nal.nal_type == NAL_SPS
+                && let Some(ref sps) = self.cached_sps {
                     self.scratch.put_slice(sps);
                     continue;
                 }
-            }
             self.scratch.put_slice(nal.data);
         }
 
@@ -256,7 +269,7 @@ impl<'a> BitReader<'a> {
         if ue % 2 == 0 {
             Some(-((ue / 2) as i32))
         } else {
-            Some(((ue + 1) / 2) as i32)
+            Some(ue.div_ceil(2) as i32)
         }
     }
 
@@ -294,17 +307,121 @@ fn rbsp_to_nal(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
     out
 }
 
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bit(&mut self, b: u8) {
+        self.cur = (self.cur << 1) | (b & 1);
+        self.bits_in_cur += 1;
+        if self.bits_in_cur == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits_in_cur = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: usize) {
+        for shift in (0..count).rev() {
+            self.write_bit(((val >> shift) & 1) as u8);
+        }
+    }
+
+    fn copy_rbsp_bits(&mut self, rbsp: &[u8], start_bit: usize, end_bit: usize) {
+        for pos in start_bit..end_bit {
+            let bit = (rbsp[pos / 8] >> (7 - (pos % 8))) & 1;
+            self.write_bit(bit);
+        }
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bit(1); // rbsp_stop_one_bit
+        while self.bits_in_cur != 0 {
+            self.write_bit(0);
+        }
+        self.bytes
+    }
+}
+
+fn find_rbsp_stop_one_bit(rbsp: &[u8]) -> Option<usize> {
+    let mut last_nz = rbsp.len();
+    while last_nz > 0 && rbsp[last_nz - 1] == 0 {
+        last_nz -= 1;
+    }
+    if last_nz == 0 {
+        return None;
+    }
+    let b = rbsp[last_nz - 1];
+    let tz = b.trailing_zeros() as usize;
+    Some((last_nz - 1) * 8 + (7 - tz))
+}
+
+/// Injects `timing_info_present_flag = 1` (`num_units_in_tick = 1`, `time_scale = 2 * fps`,
+/// `fixed_frame_rate_flag = 0`) into an H.264 SPS whose VUI omitted timing info.
+/// Self-verifies the rewritten SPS before returning it so a malformed SPS is never emitted.
+pub fn inject_sps_vui_timing_info(nal: &[u8], fps: u32) -> Option<Vec<u8>> {
+    if !(15..=120).contains(&fps) {
+        return None;
+    }
+    let parsed = parse_sps_positions(nal)?;
+    if !parsed.info.vui_present || parsed.info.timing_info_present {
+        return None;
+    }
+    let timing_bit_pos = parsed.timing_bit_pos?;
+    let rbsp = nal_to_rbsp(nal);
+    let stop_bit_pos = find_rbsp_stop_one_bit(&rbsp)?;
+    if timing_bit_pos >= stop_bit_pos {
+        return None;
+    }
+
+    let mut bw = BitWriter::new(rbsp.len() + 10);
+    bw.copy_rbsp_bits(&rbsp, 0, timing_bit_pos);
+    bw.write_bit(1); // timing_info_present_flag = 1
+    bw.write_bits(1, 32); // num_units_in_tick = 1
+    bw.write_bits(fps.saturating_mul(2), 32); // time_scale = 2 * fps (field clock)
+    bw.write_bit(0); // fixed_frame_rate_flag = 0 (mobile VFR-safe)
+    bw.copy_rbsp_bits(&rbsp, timing_bit_pos + 1, stop_bit_pos);
+
+    let new_rbsp = bw.finish_rbsp();
+    let patched = rbsp_to_nal(nal[0], &new_rbsp);
+    let verify = parse_sps_basic(&patched)?;
+    if verify.timing_info_present
+        && verify.profile_idc == parsed.info.profile_idc
+        && verify.constraint_flags == parsed.info.constraint_flags
+        && verify.level_idc == parsed.info.level_idc
+        && verify.max_num_ref_frames == parsed.info.max_num_ref_frames
+        && verify.max_num_reorder_frames == parsed.info.max_num_reorder_frames
+        && verify.max_dec_frame_buffering == parsed.info.max_dec_frame_buffering
+    {
+        Some(patched)
+    } else {
+        None
+    }
+}
+
 /// Patches an H.264 SPS NAL in-place (zero bit-shifting!) when `max_num_ref_frames <= 1`,
 /// `max_num_reorder_frames == 0`, and `max_dec_frame_buffering == 2`:
 /// changes `ue(2)` (`0b011`, 3 bits) to `ue(1)` (`0b010`, 3 bits), cutting 1 full frame
 /// (16.7–33.3 ms) of TV hardware decoder DPB buffering latency!
 pub fn patch_sps_low_latency_dpb(nal: &[u8]) -> Option<Vec<u8>> {
-    let (info, buf_bit_pos) = parse_sps_with_dpb_pos(nal)?;
+    let parsed = parse_sps_positions(nal)?;
+    let info = parsed.info;
     if info.max_num_ref_frames <= 1
         && info.max_num_reorder_frames == Some(0)
         && info.max_dec_frame_buffering == Some(2)
     {
-        let start_bit = buf_bit_pos?;
+        let start_bit = parsed.dpb_bit_pos?;
         let mut rbsp = nal_to_rbsp(nal);
         // `ue(2)` is `011` at bits `[start_bit, start_bit+1, start_bit+2]`;
         // flipping bit `start_bit + 2` from 1 -> 0 produces exact `ue(1)` = `010`!
@@ -329,10 +446,16 @@ pub fn patch_sps_low_latency_dpb(nal: &[u8]) -> Option<Vec<u8>> {
 /// Parses H.264 SPS header & VUI parameters to inspect `max_num_ref_frames` and
 /// `bitstream_restriction_flag` (which controls TV decoder reordering delay).
 pub fn parse_sps_basic(nal: &[u8]) -> Option<SpsVuiInfo> {
-    parse_sps_with_dpb_pos(nal).map(|(info, _)| info)
+    parse_sps_positions(nal).map(|p| p.info)
 }
 
-fn parse_sps_with_dpb_pos(nal: &[u8]) -> Option<(SpsVuiInfo, Option<usize>)> {
+struct ParsedSpsPositions {
+    info: SpsVuiInfo,
+    dpb_bit_pos: Option<usize>,
+    timing_bit_pos: Option<usize>,
+}
+
+fn parse_sps_positions(nal: &[u8]) -> Option<ParsedSpsPositions> {
     if nal.is_empty() || (nal[0] & 0x1F) != NAL_SPS {
         return None;
     }
@@ -340,7 +463,7 @@ fn parse_sps_with_dpb_pos(nal: &[u8]) -> Option<(SpsVuiInfo, Option<usize>)> {
     let mut br = BitReader::new(&rbsp);
 
     let profile_idc = br.read_bits(8)? as u8;
-    let _constraint_flags = br.read_bits(8)?;
+    let constraint_flags = br.read_bits(8)? as u8;
     let level_idc = br.read_bits(8)? as u8;
     let _seq_param_set_id = br.read_ue()?;
 
@@ -399,12 +522,14 @@ fn parse_sps_with_dpb_pos(nal: &[u8]) -> Option<(SpsVuiInfo, Option<usize>)> {
 
     let mut info = SpsVuiInfo {
         profile_idc,
+        constraint_flags,
         level_idc,
         max_num_ref_frames,
         ..Default::default()
     };
 
     let mut dpb_bit_pos: Option<usize> = None;
+    let mut timing_bit_pos: Option<usize> = None;
     let vui_present = br.read_bit()? == 1;
     info.vui_present = vui_present;
     if vui_present {
@@ -429,7 +554,9 @@ fn parse_sps_with_dpb_pos(nal: &[u8]) -> Option<(SpsVuiInfo, Option<usize>)> {
             let _ = br.read_ue()?;
             let _ = br.read_ue()?;
         }
+        timing_bit_pos = Some(br.bit_pos);
         if br.read_bit()? == 1 {
+            info.timing_info_present = true;
             let _ = br.read_bits(32)?;
             let _ = br.read_bits(32)?;
             let _ = br.read_bit()?;
@@ -459,7 +586,11 @@ fn parse_sps_with_dpb_pos(nal: &[u8]) -> Option<(SpsVuiInfo, Option<usize>)> {
         }
     }
 
-    Some((info, dpb_bit_pos))
+    Some(ParsedSpsPositions {
+        info,
+        dpb_bit_pos,
+        timing_bit_pos,
+    })
 }
 
 fn skip_hrd(br: &mut BitReader<'_>) -> Option<()> {
@@ -513,5 +644,34 @@ mod tests {
         assert_eq!(nals2[1].nal_type, NAL_SPS);
         assert_eq!(nals2[2].nal_type, NAL_PPS);
         assert_eq!(nals2[3].nal_type, NAL_IDR);
+    }
+
+    #[test]
+    fn injects_vui_timing_info_into_real_pixel_tensor_sps() {
+        // Real 19-byte SPS captured from Google Pixel 10 Pro `c2.google.avc.encoder`
+        let pixel_sps: [u8; 19] = [
+            0x67, 0x64, 0x00, 0x2a, 0xac, 0xd2, 0x01, 0xe0, 0x08, 0x9f, 0x96, 0x6a, 0x02, 0x02,
+            0x02, 0x0f, 0x08, 0x04, 0x2a,
+        ];
+        let orig = parse_sps_basic(&pixel_sps).expect("parse real pixel SPS");
+        assert_eq!(orig.profile_idc, 100);
+        assert_eq!(orig.level_idc, 42);
+        assert_eq!(orig.max_num_ref_frames, 1);
+        assert!(orig.vui_present);
+        assert!(!orig.timing_info_present);
+        assert_eq!(orig.max_num_reorder_frames, Some(0));
+        assert_eq!(orig.max_dec_frame_buffering, Some(1));
+
+        let patched = inject_sps_vui_timing_info(&pixel_sps, 60).expect("inject 60fps VUI timing");
+        let after = parse_sps_basic(&patched).expect("parse patched pixel SPS");
+        assert!(after.timing_info_present);
+        assert_eq!(after.profile_idc, 100);
+        assert_eq!(after.level_idc, 42);
+        assert_eq!(after.max_num_ref_frames, 1);
+        assert_eq!(after.max_num_reorder_frames, Some(0));
+        assert_eq!(after.max_dec_frame_buffering, Some(1));
+
+        // Second pass must be a no-op since timing_info is already present.
+        assert!(inject_sps_vui_timing_info(&patched, 60).is_none());
     }
 }

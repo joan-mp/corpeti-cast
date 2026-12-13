@@ -82,6 +82,7 @@ class CastForegroundService : Service() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_FPS = "fps"
         const val EXTRA_HEVC = "hevc"
+        const val EXTRA_COMPAT_ENCODER = "compat_encoder"
         const val EXTRA_BITRATE_MBPS = "bitrate_mbps"
         const val EXTRA_PLAYOUT_MS = "playout_ms"
         const val EXTRA_SINK_LATENCY = "sink_latency"
@@ -99,12 +100,14 @@ class CastForegroundService : Service() {
     }
 
     private val running = AtomicBoolean(false)
+    @Volatile
     private var nativeHandle: Long = 0L
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var mediaCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
+    private var eglPacer: EglSurfacePacer? = null
     private var audioRecord: AudioRecord? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -149,6 +152,7 @@ class CastForegroundService : Service() {
                 val reqHeight = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 val reqFps = intent.getIntExtra(EXTRA_FPS, 60)
                 val useHevc = intent.getBooleanExtra(EXTRA_HEVC, false)
+                val useCompatEncoder = intent.getBooleanExtra(EXTRA_COMPAT_ENCODER, false)
                 val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 6)
                 val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 100)
                 val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "normal"
@@ -181,6 +185,7 @@ class CastForegroundService : Service() {
                     reqHeight = reqHeight,
                     reqFps = reqFps,
                     useHevc = useHevc,
+                    useCompatEncoder = useCompatEncoder,
                     bitrateMbps = bitrateMbps,
                     playoutMs = playoutMs,
                     sinkLatency = sinkLatency,
@@ -207,6 +212,7 @@ class CastForegroundService : Service() {
         reqHeight: Int,
         reqFps: Int,
         useHevc: Boolean,
+        useCompatEncoder: Boolean,
         bitrateMbps: Int,
         playoutMs: Int,
         sinkLatency: String,
@@ -215,6 +221,7 @@ class CastForegroundService : Service() {
     ) {
         running.set(true)
         _state.value = CastUiState.Connecting(deviceName, "Negotiating Miracast (WFD)…")
+        CorpetiCastTileService.requestUpdate(this)
 
         val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = runCatching { projMgr.getMediaProjection(resultCode, resultData) }.getOrNull()
@@ -248,13 +255,20 @@ class CastForegroundService : Service() {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             try {
                 val friendlyName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim()
+                // OpenH264 (`c2.android.avc.encoder`) supports max 245,760 macroblocks/sec:
+                // 30 fps at 1080p or 60 fps at 720p. Request matching WFD fps when compat mode is on.
+                val effectiveReqFps = if (useCompatEncoder && !useHevc && reqWidth >= 1920 && reqFps > 30) {
+                    30
+                } else {
+                    reqFps
+                }
                 val handle = CorpetiNative.nativeStartSession(
                     targetIp = targetIp,
                     micePort = micePort,
                     deviceName = friendlyName,
                     width = reqWidth,
                     height = reqHeight,
-                    fps = reqFps,
+                    fps = effectiveReqFps,
                     videoHevc = useHevc,
                     bitrateKbps = bitrateMbps * 1000,
                     playoutDelayMs = playoutMs,
@@ -276,10 +290,32 @@ class CastForegroundService : Service() {
                     height = neg.height,
                     fps = neg.fps,
                     useHevc = useHevc,
+                    useCompatEncoder = useCompatEncoder,
                     bitrateBps = bitrateMbps * 1_000_000,
                 )
                 mediaCodec = codec
                 inputSurface = surface
+
+                // Start AudioPlaybackCapture BEFORE EglSurfacePacer so MediaCodec never builds up
+                // a startup backlog of encoded frames while AudioRecord initializes!
+                val audioStarted = if (wantAudio && neg.audioCodec != "none") {
+                    startAudioCapture(projection, handle, useAac = neg.audioCodec == "aac")
+                } else {
+                    false
+                }
+
+                // Bridge VirtualDisplay (1-120 Hz LTPO) to MediaCodec via a zero-copy OpenGL ES 2.0
+                // exact CFR pacer so TV decoders receive rock-solid 60/30 Hz cadence with zero 120 Hz
+                // bursts or 100 ms stalls. Falls back seamlessly to direct Surface if EGL is unavailable.
+                val vdSurface = runCatching {
+                    val pacer = EglSurfacePacer(surface, neg.width, neg.height, neg.fps)
+                    val s = pacer.start()
+                    eglPacer = pacer
+                    s
+                }.getOrElse { e ->
+                    Log.w(TAG, "EGL CFR pacer unavailable (${e.message}), using direct Surface")
+                    surface
+                }
 
                 val dpi = resources.displayMetrics.densityDpi
                 virtualDisplay = projection.createVirtualDisplay(
@@ -288,16 +324,10 @@ class CastForegroundService : Service() {
                     neg.height,
                     dpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    surface,
+                    vdSurface,
                     null,
                     mainHandler,
                 )
-
-                val audioStarted = if (wantAudio && neg.audioCodec != "none") {
-                    startAudioCapture(projection, handle, useAac = neg.audioCodec == "aac")
-                } else {
-                    false
-                }
 
                 val resLabel = "${neg.width}×${neg.height} @ ${neg.fps} Hz"
                 val codecLabel = if (useHevc) "H.265" else "H.264"
@@ -311,6 +341,7 @@ class CastForegroundService : Service() {
                     audioActive = audioStarted,
                     stats = null,
                 )
+                CorpetiCastTileService.requestUpdate(this)
 
                 startStatsPoller(handle, deviceName, targetIp, resLabel, codecLabel, playoutMs, audioStarted)
                 drainEncoderLoop(codec, handle)
@@ -328,10 +359,16 @@ class CastForegroundService : Service() {
         height: Int,
         fps: Int,
         useHevc: Boolean,
+        useCompatEncoder: Boolean,
         bitrateBps: Int,
     ): Pair<MediaCodec, Surface> {
         val mime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val codec = MediaCodec.createEncoderByType(mime)
+        val codec = if (useCompatEncoder && !useHevc) {
+            runCatching { MediaCodec.createByCodecName("c2.android.avc.encoder") }
+                .getOrElse { MediaCodec.createEncoderByType(mime) }
+        } else {
+            MediaCodec.createEncoderByType(mime)
+        }
         val caps = runCatching { codec.codecInfo.getCapabilitiesForType(mime) }.getOrNull()
         val encCaps = caps?.encoderCapabilities
 
@@ -344,9 +381,12 @@ class CastForegroundService : Service() {
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                // 33.3 ms (30 Hz) keepalive avoids double-firing 70-76 fps on 120 Hz Pixel displays
-                // while still keeping static UI responsive (CBR + QP floor already cap burst spikes).
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333L)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, (fps + 2).toFloat())
+                }
+                // EglSurfacePacer drives MediaCodec at exact CFR (1/fps); keep a wide 200 ms
+                // fallback repeat timer only in case EGL fallback to direct Surface occurs.
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
                 // Strictly enforce CBR whenever the encoder advertises support (tiers 0 and 1).
                 if (tier <= 1) {
                     val cbrMode = when {
@@ -378,11 +418,16 @@ class CastForegroundService : Service() {
                     }
                     setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                     if (!useHevc) {
-                        // Constrained Baseline eliminates High-profile CABAC/8x8/MMCO quirks
-                        // that can trigger repeated M13 IDR resets on LG webOS decoders.
+                        // Match RTSP M4's negotiated H.264 High Profile L4.2 on hardware encoders
+                        // (identical to Linux VA-API; CABAC + 8x8 gives ~25% sharper video at the
+                        // same bitrate). Use Constrained Baseline for Compatible (OpenH264) mode.
                         setInteger(
                             MediaFormat.KEY_PROFILE,
-                            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
+                            if (useCompatEncoder) {
+                                MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
+                            } else {
+                                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                            }
                         )
                         setInteger(
                             MediaFormat.KEY_LEVEL,
@@ -424,16 +469,24 @@ class CastForegroundService : Service() {
             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
         }
 
+        var m13RequestedAtMs = 0L
+
         while (running.get()) {
             when (CorpetiNative.nativePollEvent(handle)) {
                 CorpetiNative.EVENT_IDR_REQUESTED -> {
+                    m13RequestedAtMs = System.currentTimeMillis()
                     Log.i(TAG, "TV requested M13 IDR -> requesting immediate MediaCodec sync frame")
+                    runCatching { codec.setParameters(syncFrameBundle) }
+                }
+
+                CorpetiNative.EVENT_LOCAL_IDR_REQUESTED -> {
+                    Log.w(TAG, "Local video queue drop -> requesting MediaCodec sync frame")
                     runCatching { codec.setParameters(syncFrameBundle) }
                 }
 
                 CorpetiNative.EVENT_TEARDOWN -> {
                     Log.i(TAG, "TV closed Miracast session")
-                    stopCasting(resetToIdle = true)
+                    stopCasting(resetToIdle = true, waitForTeardown = true)
                     stopSelf()
                     return
                 }
@@ -446,6 +499,11 @@ class CastForegroundService : Service() {
                     if (outBuf != null && bufferInfo.size > 0) {
                         val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                        if (isKey && m13RequestedAtMs > 0L) {
+                            val recoveryMs = System.currentTimeMillis() - m13RequestedAtMs
+                            m13RequestedAtMs = 0L
+                            Log.i(TAG, "Emitted M13 recovery IDR (${bufferInfo.size} B) in ${recoveryMs} ms")
+                        }
                         val ok = if (outBuf.isDirect) {
                             CorpetiNative.nativePushVideoDirect(
                                 handle = handle,
@@ -631,6 +689,7 @@ class CastForegroundService : Service() {
         audioActive: Boolean,
     ) {
         statsThread = Thread({
+            var tick = 0
             while (running.get()) {
                 try {
                     Thread.sleep(1000L)
@@ -639,6 +698,23 @@ class CastForegroundService : Service() {
                 }
                 if (!running.get() || nativeHandle != handle) break
                 val st = CorpetiNative.getStats(handle)
+                tick++
+                if (tick % 5 == 0) {
+                    Log.i(
+                        TAG,
+                        String.format(
+                            "Stats t=%ds fps=%.1f video=%.1fMbps audio=%.0fkbps m13=%d aDrops=%d aJumps=%d pace=%dus",
+                            tick,
+                            st.fps,
+                            st.videoBitrateKbps / 1000.0,
+                            st.audioBitrateKbps,
+                            st.m13IdrRequests,
+                            st.audioDrops,
+                            st.audioJumps,
+                            st.paceLatencyUs,
+                        ),
+                    )
+                }
                 if (!st.active) {
                     if (st.error != null) {
                         failAndStop(st.error)
@@ -673,37 +749,65 @@ class CastForegroundService : Service() {
         running.set(false)
         val cur = Thread.currentThread()
 
+        // 1. IMMEDIATELY tear down MS-MICE + WFD RTSP at t=0ms BEFORE stopping AudioRecord.
+        //    Android AudioFlinger can block audioRecord.stop() for >1000ms after MediaProjection
+        //    revocation; tearing down the network first keeps disconnects instant (<50ms) and
+        //    prevents TV watchdog timeouts while WifiLock is still held!
+        val h = nativeHandle
+        nativeHandle = 0L
+        var asyncTeardown: Thread? = null
+        if (h != 0L) {
+            if (waitForTeardown) {
+                runCatching { CorpetiNative.nativeTeardownNetwork(h) }
+            } else {
+                asyncTeardown = Thread({
+                    runCatching { CorpetiNative.nativeTeardownNetwork(h) }
+                }, "corpeti-teardown-net").apply { start() }
+            }
+        }
+
         val st = statsThread
         statsThread = null
         st?.interrupt()
 
-        // Stop capture/encoders first and join producer threads BEFORE freeing the Rust handle
-        // so no thread can dereference `nativeHandle` during teardown, while keeping Wi-Fi/Wake
-        // locks held until RTSP M5->M8 + MS-MICE STOP_PROJECTION complete cleanly!
-        runCatching { audioRecord?.stop() }
-        runCatching { mediaCodec?.stop() }
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
-
-        val at = audioThread
-        audioThread = null
-        if (at != null && at != cur) runCatching { at.join(400) }
+        runCatching { eglPacer?.stop() }
+        eglPacer = null
+        runCatching { mediaCodec?.stop() }
+        runCatching { audioRecord?.stop() }
 
         val wt = workerThread
         workerThread = null
-        if (wt != null && wt != cur) runCatching { wt.join(400) }
+        if (wt != null && wt != cur) runCatching { wt.join(2000) }
 
-        if (st != null && st != cur) runCatching { st.join(300) }
+        val at = audioThread
+        audioThread = null
+        if (at != null && at != cur) runCatching { at.join(2000) }
 
-        val h = nativeHandle
-        nativeHandle = 0L
+        if (st != null && st != cur) runCatching { st.join(1000) }
+
         if (h != 0L) {
-            if (waitForTeardown) {
-                runCatching { CorpetiNative.nativeStopSession(h) }
+            val allStopped = (wt == null || wt == cur || !wt.isAlive) &&
+                (at == null || at == cur || !at.isAlive) &&
+                (st == null || st == cur || !st.isAlive)
+            if (waitForTeardown && allStopped) {
+                runCatching { CorpetiNative.nativeDestroySession(h) }
             } else {
                 Thread({
-                    runCatching { CorpetiNative.nativeStopSession(h) }
-                }, "corpeti-teardown").start()
+                    runCatching { asyncTeardown?.join(3000) }
+                    if (wt != null && wt != cur) runCatching { wt.join(3000) }
+                    if (at != null && at != cur) runCatching { at.join(3000) }
+                    if (st != null && st != cur) runCatching { st.join(1000) }
+                    val safeToFree = (wt == null || wt == cur || !wt.isAlive) &&
+                        (at == null || at == cur || !at.isAlive) &&
+                        (st == null || st == cur || !st.isAlive)
+                    if (safeToFree) {
+                        runCatching { CorpetiNative.nativeDestroySession(h) }
+                    } else {
+                        Log.w(TAG, "Producer thread still alive after teardown; skipping nativeDestroySession to avoid UAF")
+                    }
+                }, "corpeti-destroy").start()
             }
         }
 
@@ -728,17 +832,15 @@ class CastForegroundService : Service() {
         if (resetToIdle) {
             _state.value = CastUiState.Idle
         }
+        CorpetiCastTileService.requestUpdate(this)
     }
 
     private fun acquireRadioLocks() {
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            wifiLock = wm.createWifiLock(mode, "CorpetiCast:LowLatencyWifi").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }
+        // NOTE: Do NOT acquire WifiManager.WIFI_MODE_FULL_LOW_LATENCY!
+        // Silicon link-layer telemetry on Pixel 10 Pro (Broadcom bcmdhd) proved that
+        // WIFI_MODE_FULL_LOW_LATENCY slashes hardware TX retries and causes 1-21 packets/sec
+        // permanent `tx_bad` drops even at -43 dBm, triggering TV M13 resets and video artifacts.
+        // Keeping only PARTIAL_WAKE_LOCK preserves full 802.11ax Block-Ack hardware reliability.
         runCatching {
             val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CorpetiCast:StreamingWake").apply {

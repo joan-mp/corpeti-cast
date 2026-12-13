@@ -436,11 +436,10 @@ impl WfdSinkCapabilities {
                     // Format: RTP/AVP/UDP;unicast <port0> <port1> mode=play
                     let parts: Vec<&str> = val.split_whitespace().collect();
                     if parts.len() >= 3 {
-                        if let Ok(p0) = parts[1].parse::<u16>() {
-                            if p0 > 0 {
+                        if let Ok(p0) = parts[1].parse::<u16>()
+                            && p0 > 0 {
                                 rtp_port0 = p0;
                             }
-                        }
                         if let Ok(p1) = parts[2].parse::<u16>() {
                             rtp_port1 = p1;
                         }

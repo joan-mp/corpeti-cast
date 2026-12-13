@@ -493,6 +493,7 @@ async fn run_cast_session(
             iframe_pacing_us: config.video.iframe_pacing_us,
             pframe_pacing_us: config.video.pframe_pacing_us,
             max_burst_mbps: 120,
+            batch_packets: 1,
             enable_qos_dscp: config.video.enable_qos_dscp,
             sndbuf_bytes: 4 * 1024 * 1024,
         },
@@ -629,6 +630,7 @@ async fn run_cast_session(
         .name("corpeti-rtp-pump".into())
         .spawn(move || {
             let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, Some(neg_audio_codec));
+            muxer.set_target_fps(neg_fps);
             let mut ts_buf = Vec::with_capacity(256 * 1024);
             let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
             let mut pcr_ts_buf = Vec::with_capacity(1024);
@@ -668,11 +670,10 @@ async fn run_cast_session(
                         pump_metrics.audio_pts_drops.fetch_add(1, Ordering::Relaxed);
                         continue;
                     };
-                    if let Some(expected) = prev_cursor {
-                        if apts != expected {
+                    if let Some(expected) = prev_cursor
+                        && apts != expected {
                             pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
                         }
-                    }
 
                     audio_ts_buf.clear();
                     let payload = match aframe.codec {
@@ -715,17 +716,16 @@ async fn run_cast_session(
                 // 2. Keep PCR flowing every <= 80 ms even during Pause/Freeze/Blank/Idle!
                 let pcr_hb = now_90k();
                 pcr_ts_buf.clear();
-                if muxer.emit_pcr_heartbeat(pcr_hb, &mut pcr_ts_buf) {
-                    if let Err(e) = rtp_sender.send_ts_immediate(&pcr_ts_buf, pcr_hb as u32) {
+                if muxer.emit_pcr_heartbeat(pcr_hb, &mut pcr_ts_buf)
+                    && let Err(e) = rtp_sender.send_ts_immediate(&pcr_ts_buf, pcr_hb as u32) {
                         warn!("[session={}] RTP PCR heartbeat error: {:#}", session_id, e);
                         *pump_err_w.lock() = Some(format!("RTP PCR send error: {:#}", e));
                         break;
                     }
-                }
 
                 // 3. Privacy Curtain (Blank) works EVEN IF video capture is idle/stalled!
-                if is_blank && !is_paused && last_black_sent.elapsed() >= Duration::from_millis(100) {
-                    if let Some(ref blk) = black_idr {
+                if is_blank && !is_paused && last_black_sent.elapsed() >= Duration::from_millis(100)
+                    && let Some(ref blk) = black_idr {
                         let pcr = now_90k();
                         let vpts = src_clock.map_video_pts(GST_CLOCK_TIME_NONE, pcr, playout_offset_90k);
                         ts_buf.clear();
@@ -736,7 +736,6 @@ async fn run_cast_session(
                         }
                         last_black_sent = Instant::now();
                     }
-                }
 
                 // 4. Pull next encoded video Access Unit (3 ms timeout keeps audio smooth during mode swaps!)
                 match v_rx.recv_timeout(Duration::from_millis(3)) {
@@ -828,7 +827,7 @@ async fn run_cast_session(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        if display_handle.as_ref().map_or(false, |d| d.is_closed()) {
+        if display_handle.as_ref().is_some_and(|d| d.is_closed()) {
             startup_err = Some(anyhow!("Display capture session closed before first frame"));
             break;
         }
@@ -909,7 +908,7 @@ async fn run_cast_session(
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
-                    if display_handle.as_ref().map_or(false, |d| d.is_closed()) {
+                    if display_handle.as_ref().is_some_and(|d| d.is_closed()) {
                         terminal_error = Some(anyhow!("Display capture source closed externally"));
                         break;
                     }
@@ -944,7 +943,7 @@ async fn run_cast_session(
 
                     // Emit structured 1-second session summary (every 2nd 500ms tick)
                     log_tick_counter += 1;
-                    if log_tick_counter % 2 == 0 {
+                    if log_tick_counter.is_multiple_of(2) {
                         let a_cap_now = a_bytes_cap.load(Ordering::Relaxed);
                         let a_out_now = metrics.audio_bytes_encoded.load(Ordering::Relaxed);
                         let a_in_kbps = (a_cap_now.saturating_sub(last_log_a_cap) as f64 * 8.0) / 1000.0;
@@ -979,7 +978,7 @@ async fn run_cast_session(
                     // Smooth Adaptive Bitrate recovery ONLY if link has been clean for 10s
                     if config.video.adaptive_bitrate
                         && current_bitrate_kbps < config.video.bitrate_kbps
-                        && last_m13_at.map_or(true, |t| t.elapsed() > Duration::from_secs(10))
+                        && last_m13_at.is_none_or(|t| t.elapsed() > Duration::from_secs(10))
                     {
                         let next = (current_bitrate_kbps + 1000).min(config.video.bitrate_kbps);
                         if video_enc.set_bitrate_kbps(next).is_ok() {
@@ -1239,11 +1238,10 @@ async fn run_cast_session(
 /// 2. Static hostname from `/etc/hostname`
 /// 3. Kernel transient hostname from `/proc/sys/kernel/hostname`
 fn hostname_str() -> String {
-    if let Ok(info) = std::fs::read_to_string("/etc/machine-info") {
-        if let Some(pretty) = parse_pretty_hostname(&info) {
+    if let Ok(info) = std::fs::read_to_string("/etc/machine-info")
+        && let Some(pretty) = parse_pretty_hostname(&info) {
             return pretty;
         }
-    }
     for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
         if let Ok(s) = std::fs::read_to_string(path) {
             let trimmed = s.trim();

@@ -232,6 +232,7 @@ impl VideoEncoderHandle {
                 // `meta_window_actor_get_image()` renders at ceil(scale)=2x while
                 // `SPA_META_VideoCrop` uses unscaled buffer bounds (causing a 1.5x zoomed crop
                 // on fractional 133% scaling).
+                #[allow(clippy::type_complexity)]
                 let mut launched: Option<(Arc<GstElement>, Arc<GstElement>, GstElement, String, Option<String>)> = None;
                 let mut dmabuf_fail_reason: Option<String> = None;
 
@@ -369,7 +370,7 @@ impl VideoEncoderHandle {
                                 } else {
                                     worker_drop_cnt.fetch_add(1, Ordering::Relaxed);
                                     if awaiting_idr_since
-                                        .map_or(false, |t| t.elapsed() > Duration::from_millis(500))
+                                        .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
                                     {
                                         warn!("IDR recovery overdue (>500 ms) -> re-triggering GstForceKeyUnit");
                                         worker_enc.send_force_key_unit();
@@ -386,7 +387,7 @@ impl VideoEncoderHandle {
                             let sig = quick_payload_signature(&sample.data);
                             let is_keepalive_repeat = !is_keyframe
                                 && sample.data.len() < 1_800
-                                && last_payload_sig.map_or(false, |(prev_len, prev_hash)| {
+                                && last_payload_sig.is_some_and(|(prev_len, prev_hash)| {
                                     prev_len.abs_diff(sample.data.len()) <= 16
                                         && (prev_hash == sig || sample.data.len() < 600)
                                 });
@@ -650,11 +651,10 @@ fn start_and_verify_pipewire_pipeline(
                 GstBusEvent::Eos => bail!("GStreamer startup received immediate EOS"),
             }
         }
-        if let Some(ref pw) = pwsrc {
-            if let Some(caps) = pw.pad_caps_string("src") {
+        if let Some(ref pw) = pwsrc
+            && let Some(caps) = pw.pad_caps_string("src") {
                 return Ok((pipe, venc, vsink, caps));
             }
-        }
         std::thread::sleep(Duration::from_millis(20));
     }
 

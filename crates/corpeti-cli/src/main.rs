@@ -251,7 +251,7 @@ async fn main() -> Result<()> {
         }
         Commands::Monitors => {
             let mons = DisplayManager::list_monitors().await?;
-            println!("{:<12} {:<16} {:<16} {:<12} {:<8} {}", "CONNECTOR", "PRODUCT", "MODE", "POSITION", "SCALE", "FLAGS");
+            println!("{:<12} {:<16} {:<16} {:<12} {:<8} FLAGS", "CONNECTOR", "PRODUCT", "MODE", "POSITION", "SCALE");
             for m in mons {
                 let mut flags = Vec::new();
                 if m.is_primary {
@@ -290,7 +290,7 @@ async fn main() -> Result<()> {
             } else if devices.is_empty() {
                 println!("No Miracast displays found. Tip: make sure Screen Mirroring / Miracast is enabled on your TV, or test locally with `corpeti-cast sink`.");
             } else {
-                println!("{:<28} {:<24} {:<20} {:<18} {}", "ID", "NAME", "PROTOCOL", "ADDR", "SIGNAL");
+                println!("{:<28} {:<24} {:<20} {:<18} SIGNAL", "ID", "NAME", "PROTOCOL", "ADDR");
                 for dev in devices {
                     let addr = dev
                         .ip

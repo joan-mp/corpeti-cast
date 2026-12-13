@@ -538,6 +538,7 @@ impl DisplayManager {
             return Ok(());
         };
 
+        #[allow(clippy::type_complexity)]
         let mut new_logical: Vec<(i32, i32, f64, u32, bool, Vec<(String, String, HashMap<String, Value<'_>>)>)> =
             Vec::new();
 
@@ -676,8 +677,8 @@ impl DisplayManager {
             let returned_type = stream_props
                 .get("source_type")
                 .and_then(|v| u32::try_from(v).ok());
-            if let Some(st) = returned_type {
-                if st != 4 {
+            if let Some(st) = returned_type
+                && st != 4 {
                     if let Ok(sp) = Proxy::new(&conn, PORTAL_SERVICE, session_path.as_str(), "org.freedesktop.portal.Session").await {
                         let _ = sp.call::<_, _, ()>("Close", &()).await;
                     }
@@ -686,7 +687,6 @@ impl DisplayManager {
                         st
                     );
                 }
-            }
         }
 
         // 4. OpenPipeWireRemote -> OwnedFd
@@ -737,15 +737,13 @@ fn spawn_session_closed_watcher(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         use futures_lite::StreamExt;
-        if let Ok(proxy) = Proxy::new(&conn, service, path.as_str(), iface).await {
-            if let Ok(mut stream) = proxy.receive_signal("Closed").await {
-                if stream.next().await.is_some() {
+        if let Ok(proxy) = Proxy::new(&conn, service, path.as_str(), iface).await
+            && let Ok(mut stream) = proxy.receive_signal("Closed").await
+                && stream.next().await.is_some() {
                     warn!("Display capture session {} emitted Closed signal!", path);
                     closed_flag.store(true, Ordering::Release);
                     notify.notify_waiters();
                 }
-            }
-        }
     })
 }
 

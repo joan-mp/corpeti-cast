@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -31,9 +33,13 @@ class TvDiscoveryManager(
     companion object {
         private const val TAG = "TvDiscovery"
         private const val MICE_SERVICE_TYPE = "_display._tcp."
+        private const val PREFS_NAME = "corpeti_tv_cache"
+        private const val KEY_SAVED_TVS = "saved_tvs_v1"
+        private const val MAX_SAVED_TVS = 8
     }
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val resolveExecutor = Executors.newSingleThreadExecutor()
@@ -48,6 +54,10 @@ class TvDiscoveryManager(
     private var activeListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var scanJob: Job? = null
+
+    init {
+        loadSavedTvs()
+    }
 
     fun startScan(durationMs: Long = 4500L) {
         stopScan()
@@ -103,13 +113,70 @@ class TvDiscoveryManager(
         return tv
     }
 
-    private fun upsertDevice(tv: DiscoveredTv) {
+    private fun upsertDevice(tv: DiscoveredTv, persist: Boolean = true) {
         val key = "${tv.ip}:${tv.port}"
         val existing = foundByKey[key]
-        // Prefer friendly mDNS name over generic "TV (ip)" label.
-        if (existing == null || existing.source == "Direct IP" || tv.name.length > existing.name.length) {
-            foundByKey[key] = tv
-            _devices.value = foundByKey.values.sortedBy { it.name.lowercase() }
+        // Prefer live mDNS discovery & friendly names over generic "Saved" or "Direct IP" labels.
+        val replace = existing == null ||
+            existing.source == "Saved" ||
+            existing.source == "Direct IP" ||
+            (tv.source != "Saved" && tv.name.length >= existing.name.length)
+        if (replace) {
+            val mergedName = if (existing != null && tv.source == "Direct IP" && existing.name.length > tv.name.length) {
+                existing.name
+            } else {
+                tv.name
+            }
+            foundByKey[key] = tv.copy(name = mergedName)
+            _devices.value = foundByKey.values.sortedWith(
+                compareBy<DiscoveredTv> { if (it.source == "Saved") 1 else 0 }
+                    .thenBy { it.name.lowercase() }
+            )
+            if (persist) {
+                saveTvs()
+            }
+        }
+    }
+
+    private fun loadSavedTvs() {
+        val raw = prefs.getString(KEY_SAVED_TVS, null) ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val ip = o.optString("ip", "")
+                if (ip.isBlank()) continue
+                val port = o.optInt("port", 7250).coerceIn(1, 65535)
+                val name = o.optString("name", "Miracast TV ($ip)")
+                val id = o.optString("id", "saved:$ip:$port")
+                upsertDevice(
+                    DiscoveredTv(
+                        id = id,
+                        name = name,
+                        ip = ip,
+                        port = port,
+                        source = "Saved",
+                    ),
+                    persist = false,
+                )
+            }
+        }
+    }
+
+    private fun saveTvs() {
+        runCatching {
+            val arr = JSONArray()
+            foundByKey.values.take(MAX_SAVED_TVS).forEach { tv ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", tv.id)
+                        put("name", tv.name)
+                        put("ip", tv.ip)
+                        put("port", tv.port)
+                    }
+                )
+            }
+            prefs.edit().putString(KEY_SAVED_TVS, arr.toString()).apply()
         }
     }
 

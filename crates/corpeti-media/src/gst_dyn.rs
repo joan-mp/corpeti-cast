@@ -143,9 +143,8 @@ type FnGFree = unsafe extern "C" fn(*mut c_void);
 type FnGObjectSetUint = unsafe extern "C" fn(*mut c_void, *const c_char, c_uint, ...);
 type FnGObjectSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, ...);
 
-/// ABI-exact `GstMessage` header prefix (`mini_object` + `lock` + `cond` + `type`).
-/// Note: We avoid reading `type` by raw offset; instead we pop ERROR and EOS separately via
-/// `gst_bus_pop_filtered` so there is ZERO struct-layout dependence on `GstMessage`!
+// Note: We avoid reading `GstMessage.type` by raw offset; instead we pop ERROR and EOS separately
+// via `gst_bus_pop_filtered` so there is ZERO struct-layout dependence on `GstMessage`!
 
 /// Global singleton holding dynamically loaded GStreamer 1.0 function pointers.
 pub struct GstDyn {

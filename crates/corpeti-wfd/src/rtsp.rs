@@ -232,6 +232,7 @@ impl RtspSourceServer {
 
     /// Waits for a Miracast Sink (TV) to connect, completes the full M1–M7 handshake,
     /// and spawns the background M13/M16 control task.
+    #[allow(clippy::too_many_arguments)]
     pub async fn accept_and_negotiate(
         &self,
         desired_width: u32,
@@ -440,11 +441,10 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
                     got_m5_ok = true;
                 }
                 RtspMessage::Request { ref method, .. } if method == "SETUP" => {
-                    if let Some(transport) = msg.header("transport") {
-                        if let Some(port) = parse_client_port(transport) {
+                    if let Some(transport) = msg.header("transport")
+                        && let Some(port) = parse_client_port(transport) {
                             sink_rtp_port = port;
                         }
-                    }
                     let resp = format!(
                         "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {};timeout=60\r\nTransport: RTP/AVP/UDP;unicast;client_port={};server_port={}\r\n\r\n",
                         msg.cseq(),
@@ -505,32 +505,49 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
             loop {
                 tokio::select! {
                     Some(done_tx) = teardown_rx.recv() => {
+                        let td_start = Instant::now();
                         let m5_td = format!(
                             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: {}\r\nSession: {}\r\nContent-Type: text/parameters\r\nContent-Length: 30\r\n\r\nwfd_trigger_method: TEARDOWN\r\n",
                             cseq, session_id
                         );
+                        info!("RTSP sending M5 TEARDOWN (CSeq={} Session={})", cseq, session_id);
                         let _ = write_rtsp(&mut writer, &m5_td).await;
                         // Complete the WFD §6.1.12 M5 -> M8 handshake: wait briefly for Sink's
                         // `200 OK` + `TEARDOWN` request and reply `200 OK` before closing TCP.
                         let deadline = Instant::now() + Duration::from_millis(1200);
+                        let mut got_m8 = false;
                         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
                             match tokio::time::timeout(rem, read_rtsp_message(&mut reader)).await {
                                 Ok(Ok(msg @ RtspMessage::Request { .. })) => {
-                                    if let RtspMessage::Request { ref method, .. } = msg {
-                                        if method == "TEARDOWN" {
+                                    if let RtspMessage::Request { ref method, .. } = msg
+                                        && method == "TEARDOWN" {
                                             let resp = format!(
                                                 "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {}\r\n\r\n",
                                                 msg.cseq(),
                                                 session_id
                                             );
                                             let _ = write_rtsp(&mut writer, &resp).await;
+                                            got_m8 = true;
+                                            info!("RTSP completed M5->M8 TEARDOWN handshake in {} ms", td_start.elapsed().as_millis());
                                             break;
                                         }
-                                    }
                                 }
-                                Ok(Ok(RtspMessage::Response { .. })) => continue,
-                                _ => break,
+                                Ok(Ok(RtspMessage::Response { status_code, .. })) => {
+                                    info!("RTSP M5 response {} in {} ms", status_code, td_start.elapsed().as_millis());
+                                    continue;
+                                }
+                                Ok(Err(e)) => {
+                                    info!("RTSP teardown read ended ({}) in {} ms", e, td_start.elapsed().as_millis());
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!("RTSP M8 TEARDOWN wait timed out after {} ms", td_start.elapsed().as_millis());
+                                    break;
+                                }
                             }
+                        }
+                        if !got_m8 {
+                            info!("RTSP teardown closing without explicit M8 after {} ms", td_start.elapsed().as_millis());
                         }
                         let _ = done_tx.send(());
                         break;
@@ -741,11 +758,10 @@ wfd_standby_resume_capability: supported\r\n",
         };
         let mut pres_url = format!("rtsp://{}/wfd1.0/streamid=0", source_rtsp_addr.ip());
         for line in m4_body.lines() {
-            if let Some(rest) = line.strip_prefix("wfd_presentation_URL:") {
-                if let Some(u) = rest.split_whitespace().next() {
+            if let Some(rest) = line.strip_prefix("wfd_presentation_URL:")
+                && let Some(u) = rest.split_whitespace().next() {
                     pres_url = u.to_string();
                 }
-            }
         }
         write_rtsp(&mut writer, &format!("RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n", m4_cseq)).await?;
 

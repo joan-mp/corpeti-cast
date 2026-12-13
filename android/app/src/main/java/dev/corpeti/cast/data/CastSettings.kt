@@ -24,12 +24,18 @@ enum class AudioCodecOption(val label: String, val preferAac: Boolean) {
     LPCM("LPCM", false),
 }
 
+enum class EncoderOption(val label: String, val useCompatSoftware: Boolean) {
+    HARDWARE("Hardware", false),
+    COMPATIBLE("Compatible", true),
+}
+
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
-    val latency: LatencyPreset = LatencyPreset.SMOOTH,
+    val latency: LatencyPreset = LatencyPreset.LOW,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
+    val encoder: EncoderOption = EncoderOption.HARDWARE,
     val audioCodec: AudioCodecOption = AudioCodecOption.LPCM,
-    val bitrateMbps: Int = 6,
+    val bitrateMbps: Int = 14,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
@@ -51,6 +57,7 @@ class CastSettingsStore(context: Context) {
         val resName = prefs.getString("resolution", ResolutionPreset.P1080_60.name)
         val latName = prefs.getString("latency", LatencyPreset.SMOOTH.name)
         val codecName = prefs.getString("codec", VideoCodecOption.H264.name)
+        val encoderName = prefs.getString("encoder", EncoderOption.HARDWARE.name)
         val audioCodecName = prefs.getString("audio_codec", AudioCodecOption.LPCM.name)
         return CastSettings(
             resolution = ResolutionPreset.entries.firstOrNull { it.name == resName }
@@ -59,6 +66,8 @@ class CastSettingsStore(context: Context) {
                 ?: LatencyPreset.SMOOTH,
             videoCodec = VideoCodecOption.entries.firstOrNull { it.name == codecName }
                 ?: VideoCodecOption.H264,
+            encoder = EncoderOption.entries.firstOrNull { it.name == encoderName }
+                ?: EncoderOption.HARDWARE,
             audioCodec = AudioCodecOption.entries.firstOrNull { it.name == audioCodecName }
                 ?: AudioCodecOption.LPCM,
             bitrateMbps = prefs.getInt("bitrate_mbps", 6).coerceIn(4, 24),
@@ -73,6 +82,7 @@ class CastSettingsStore(context: Context) {
             .putString("resolution", settings.resolution.name)
             .putString("latency", settings.latency.name)
             .putString("codec", settings.videoCodec.name)
+            .putString("encoder", settings.encoder.name)
             .putString("audio_codec", settings.audioCodec.name)
             .putInt("bitrate_mbps", settings.bitrateMbps)
             .putBoolean("include_audio", settings.includeAudio)

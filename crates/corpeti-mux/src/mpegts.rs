@@ -54,6 +54,8 @@ pub struct MpegTsMuxer {
     cc_audio: u8,
     last_psi_pcr_90k: Option<u64>,
     last_pcr_90k: Option<u64>,
+    pmt_version: u8,
+    last_pmt_avc_sig: Option<(u8, u8, u8)>,
     lpcm_frame_counter: u8,
     /// Pre-allocated PES assembly buffer (zero allocation on hot path!).
     pes_buf: Vec<u8>,
@@ -76,6 +78,8 @@ impl MpegTsMuxer {
             cc_audio: 0,
             last_psi_pcr_90k: None,
             last_pcr_90k: None,
+            pmt_version: 0,
+            last_pmt_avc_sig: None,
             lpcm_frame_counter: 0,
             pes_buf: Vec::with_capacity(512 * 1024),
         }
@@ -85,6 +89,10 @@ impl MpegTsMuxer {
         self.audio_codec = audio_codec;
         // Force immediate PAT/PMT refresh on next packet
         self.last_psi_pcr_90k = None;
+    }
+
+    pub fn set_target_fps(&mut self, fps: u32) {
+        self.h264.set_target_fps(fps);
     }
 
     pub fn h264_normalizer(&self) -> &H264Normalizer {
@@ -102,26 +110,26 @@ impl MpegTsMuxer {
                 }
                 prev.wrapping_add(1)
             }
-            Some(prev) if !force && pcr_90k.wrapping_sub(prev) < 1_800 => return,
+            Some(prev) if !force && pcr_90k.wrapping_sub(prev) < 1_350 => return,
             _ => pcr_90k,
         };
         self.emit_pcr(mono_pcr & 0x1_FFFF_FFFF, 0, out);
         self.last_pcr_90k = Some(mono_pcr);
     }
 
-    /// Emits a standalone PCR heartbeat (and refreshes PAT/PMT if needed) whenever at least 80 ms
-    /// (7200 ticks on 90 kHz) has elapsed since the previous PCR — guarantees PCR flows <= 100 ms
-    /// even when video is paused, frozen, blanked, or skipping dependent frames during IDR recovery.
+    /// Emits a standalone PCR heartbeat (and refreshes PAT/PMT if needed) whenever at least 30 ms
+    /// (2700 ticks on 90 kHz) has elapsed since the previous PCR — guarantees PCR strictly obeys
+    /// ISO/IEC 13818-1 (<= 40 ms) even when mobile LTPO displays drop to 1–24 Hz or video is paused.
     pub fn emit_pcr_heartbeat(&mut self, pcr_90k: u64, out: &mut Vec<u8>) -> bool {
         let need_pcr = self
             .last_pcr_90k
-            .map_or(true, |prev| pcr_90k > prev && pcr_90k.wrapping_sub(prev) >= 7_200);
+            .is_none_or(|prev| pcr_90k > prev && pcr_90k.wrapping_sub(prev) >= 2_250);
         if !need_pcr {
             return false;
         }
         let need_psi = self
             .last_psi_pcr_90k
-            .map_or(true, |last| pcr_90k.wrapping_sub(last) >= 9_000);
+            .is_none_or(|last| pcr_90k.wrapping_sub(last) >= 9_000);
         if need_psi {
             self.emit_pat(out);
             self.emit_pmt(out);
@@ -182,7 +190,7 @@ impl MpegTsMuxer {
         let need_psi = info.is_idr
             || self
                 .last_psi_pcr_90k
-                .map_or(true, |last| pcr_90k.wrapping_sub(last) >= 9_000);
+                .is_none_or(|last| pcr_90k.wrapping_sub(last) >= 9_000);
         if need_psi {
             self.emit_pat(out);
             self.emit_pmt(out);
@@ -342,12 +350,25 @@ impl MpegTsMuxer {
 
     /// Emits a 188-byte Program Map Table (PMT) with WFD-compliant PIDs & descriptors.
     pub fn emit_pmt(&mut self, out: &mut Vec<u8>) {
+        let avc_sig = self
+            .h264
+            .last_sps_info()
+            .map(|s| (s.profile_idc, s.constraint_flags, s.level_idc))
+            .unwrap_or((0x64, 0x00, 0x2A));
+        if !self.video_is_hevc {
+            if let Some(prev) = self.last_pmt_avc_sig
+                && prev != avc_sig {
+                    self.pmt_version = (self.pmt_version + 1) & 0x1F;
+                }
+            self.last_pmt_avc_sig = Some(avc_sig);
+        }
+
         let mut section = Vec::with_capacity(64);
         section.push(0x02); // table_id = PMT
         section.push(0xB0); // placeholder for section_length high
         section.push(0x00); // placeholder for section_length low
         section.extend_from_slice(&[0x00, 0x01]); // program_number = 1
-        section.push(0xC1); // version=0, current_next=1
+        section.push(0xC1 | ((self.pmt_version & 0x1F) << 1)); // version, current_next=1
         section.push(0x00); // section_number
         section.push(0x00); // last_section_number
         section.push(0xE0 | ((PID_PCR >> 8) as u8 & 0x1F));
@@ -372,8 +393,10 @@ impl MpegTsMuxer {
             section.push(STREAM_TYPE_H264);
             section.push(0xE0 | ((PID_VIDEO >> 8) as u8 & 0x1F));
             section.push((PID_VIDEO & 0xFF) as u8);
-            // AVC Video Descriptor (tag=0x28, len=4): High profile (0x64), constraint=0, level=4.2 (0x2A), flags=0x3F
-            let avc_desc: [u8; 6] = [0x28, 0x04, 0x64, 0x00, 0x2A, 0x3F];
+            // AVC Video Descriptor (tag=0x28, len=4): mirror actual SPS profile/constraints/level
+            // so strict TV demuxers never see a mismatch between PMT and SPS (e.g. CBP vs High).
+            let (profile_idc, constraint_flags, level_idc) = avc_sig;
+            let avc_desc: [u8; 6] = [0x28, 0x04, profile_idc, constraint_flags, level_idc, 0x3F];
             section.push(0xF0);
             section.push(avc_desc.len() as u8);
             section.extend_from_slice(&avc_desc);
@@ -610,11 +633,10 @@ impl TsDemuxer {
 
             // Check continuity counter for payload-bearing packets
             if has_payload && pid != 0x1FFF {
-                if let Some(prev) = self.last_cc[pid as usize] {
-                    if ((prev + 1) & 0x0F) != cc {
+                if let Some(prev) = self.last_cc[pid as usize]
+                    && ((prev + 1) & 0x0F) != cc {
                         self.cc_errors += 1;
                     }
-                }
                 self.last_cc[pid as usize] = Some(cc);
             }
 
@@ -642,26 +664,23 @@ impl TsDemuxer {
 
             match pid {
                 PID_PAT => events.push(TsDemuxPacket::Pat),
-                PID_PMT => {
-                    if pusi && !payload.is_empty() {
+                PID_PMT
+                    if pusi && !payload.is_empty() => {
                         let ptr = payload[0] as usize;
-                        if 1 + ptr < payload.len() {
-                            if let Some(pmt) = parse_pmt_section(&payload[1 + ptr..]) {
+                        if 1 + ptr < payload.len()
+                            && let Some(pmt) = parse_pmt_section(&payload[1 + ptr..]) {
                                 events.push(pmt);
                             }
-                        }
                     }
-                }
                 PID_VIDEO => {
                     if pusi {
-                        if let Some(pts) = self.video_pts.take() {
-                            if !self.video_acc.is_empty() {
+                        if let Some(pts) = self.video_pts.take()
+                            && !self.video_acc.is_empty() {
                                 events.push(TsDemuxPacket::VideoAu {
                                     pts_90k: pts,
                                     data: std::mem::take(&mut self.video_acc),
                                 });
                             }
-                        }
                         if let Some((pts, body)) = parse_pes_header(payload) {
                             self.video_pts = Some(pts);
                             self.video_acc.extend_from_slice(body);
@@ -689,14 +708,13 @@ impl TsDemuxer {
 
     pub fn flush(&mut self) -> Vec<TsDemuxPacket> {
         let mut events = Vec::new();
-        if let Some(pts) = self.video_pts.take() {
-            if !self.video_acc.is_empty() {
+        if let Some(pts) = self.video_pts.take()
+            && !self.video_acc.is_empty() {
                 events.push(TsDemuxPacket::VideoAu {
                     pts_90k: pts,
                     data: std::mem::take(&mut self.video_acc),
                 });
             }
-        }
         self.flush_audio(&mut events);
         events
     }
@@ -842,5 +860,59 @@ mod tests {
             }
         }
         assert!(saw_pat && saw_pmt && saw_pcr && saw_video && saw_audio);
+    }
+
+    #[test]
+    fn pmt_avc_descriptor_mirrors_sps_and_bumps_version_on_change() {
+        let mut muxer = MpegTsMuxer::new(Some(AudioCodec::Lpcm48k));
+        let mut out1 = Vec::new();
+        // Before any SPS, PMT defaults to High 4.2 (0x64 0x00 0x2A), version 0.
+        muxer.emit_pmt(&mut out1);
+        assert_eq!(out1[10] & 0x3E, 0); // version = 0
+
+        // After muxing a real Constrained Baseline L4.2 SPS (captured from Pixel 10 Pro),
+        // PMT mirrors (0x42 0x40 0x2A) and bumps version to 1.
+        let cbp_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0x40, 0x2a, 0xe9, 0x00, 0xf0, 0x04, 0x4f, 0xcb, 0x35, 0x01,
+            0x01, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x1e, 0x03, 0xc2, 0x01,
+            0x0a, 0x80,
+            0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+        ];
+        let mut out2 = Vec::new();
+        muxer.mux_video_au_with_pcr(&cbp_idr, 90_000, 88_200, &mut out2);
+        let pmt_pkt = out2
+            .chunks_exact(TS_PACKET_SIZE)
+            .find(|p| (((p[1] & 0x1F) as u16) << 8 | p[2] as u16) == PID_PMT)
+            .expect("PMT emitted on IDR");
+        // Byte 4 is pointer_field=0, section starts at byte 5: byte 10 has version in bits 5..1.
+        assert_eq!((pmt_pkt[10] >> 1) & 0x1F, 1);
+        // AVC descriptor (0x28 0x04 <profile> <constraints> <level> 0x3F)
+        assert!(pmt_pkt.windows(6).any(|w| w == [0x28, 0x04, 0x42, 0x40, 0x2A, 0x3F]));
+    }
+
+    #[test]
+    fn pcr_heartbeat_strictly_obeys_iso_40ms_ceiling() {
+        let mut muxer = MpegTsMuxer::new(Some(AudioCodec::Lpcm48k));
+        let mut out = Vec::new();
+        let mut emitted_pcrs = Vec::new();
+        // Step in 5 ms increments (450 ticks) across 2 seconds of idle screen.
+        for step in 0..400u64 {
+            let pcr = 90_000 + step * 450;
+            out.clear();
+            if muxer.emit_pcr_heartbeat(pcr, &mut out) {
+                emitted_pcrs.push(pcr);
+            }
+        }
+        assert!(emitted_pcrs.len() >= 70, "expected >=70 heartbeats in 2s");
+        for win in emitted_pcrs.windows(2) {
+            let delta_ticks = win[1] - win[0];
+            assert!(
+                delta_ticks <= 3_600,
+                "PCR gap {} ticks ({:.1} ms) violated ISO 13818-1 40 ms ceiling",
+                delta_ticks,
+                delta_ticks as f64 / 90.0
+            );
+        }
     }
 }
