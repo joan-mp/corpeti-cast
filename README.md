@@ -43,7 +43,7 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
 | **KDE Plasma / Hyprland / Sway** | **Tier 2 (Portal)** | Mirror & Window via XDG Desktop Portal; Extend requires Portal virtual output (`types=4`) |
 | **AMD GPU (VA-API `vah264enc`)** | **Verified** | Zero-copy DMA-BUF 1080p60 tested on Radeon 880M (VCN 4.0) |
 | **Intel GPU (VA-API `vah264enc`)** | **Expected to work** | Uses the same GStreamer VA-API DMA-BUF path — community reports welcome! |
-| **Android 10+ (APK)** | **Preview (`android/`)** | LAN MS-MICE mirror caster sharing the Rust WFD/MPEG-TS/RTP core + zero-copy `MediaCodec` |
+| **Android 10+ (APK)** | **Experimental (Rough)** | LAN MS-MICE mirror caster in `android/` — **currently buggy/unusable for daily use** (heavy M13 artifacts on Pixel + LG webOS, and disconnecting can lock up LG TV port `7250` until a TV power cycle). PRs welcome! |
 | **NVIDIA GPU (`nvh264enc`)** | **Experimental** | Pipeline implemented, untested on real NVIDIA hardware — testers welcome! |
 | **LG webOS over LAN (MS-MICE)** | **Verified** | Tested on LG OLED65GX6LA (`1080p60` & `720p60` LPCM) |
 | **Wi-Fi Direct P2P (Samsung / Roku / Fire TV / Dongles)** | **Experimental** | NetworkManager P2P + WFD IE implemented, needs real-device testing |
@@ -202,8 +202,10 @@ corpeti-cast/
 │   ├── corpeti-wfd/      # WFD RTSP 1.0 (M1–M16), MS-MICE signaling, Wi-Fi P2P NM D-Bus
 │   ├── corpeti-media/    # Dynamic VA-API/HEVC encoder, Mutter/Portal capture, PipeWire audio, Dash to Panel sync
 │   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous benchmark suite
-│   ├── corpeti-daemon/   # `corpeti-castd` background daemon & Unix socket JSON-RPC server
-│   └── corpeti-cli/      # `corpeti-cast` CLI
+│   ├── corpeti-daemon/      # `corpeti-castd` background daemon & Unix socket JSON-RPC server
+│   ├── corpeti-cli/         # `corpeti-cast` CLI
+│   └── corpeti-android-ffi/ # Experimental Android JNI bridge (`libcorpeti_android.so`)
+├── android/                 # Experimental Android 10+ Compose APK (work in progress)
 ├── packaging/
 │   ├── gui/corpeti-cast-gui.py                  # Native GTK4 + libadwaita desktop GUI
 │   ├── gnome-extension/corpeti-cast@corpeti.dev/ # GNOME Shell Quick Settings tile (EGO-ready)
