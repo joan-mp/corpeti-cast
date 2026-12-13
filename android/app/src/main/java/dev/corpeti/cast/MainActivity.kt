@@ -164,6 +164,7 @@ class MainActivity : ComponentActivity() {
             putExtra(CastForegroundService.EXTRA_PLAYOUT_MS, settings.latency.playoutMs)
             putExtra(CastForegroundService.EXTRA_SINK_LATENCY, settings.latency.sinkMode)
             putExtra(CastForegroundService.EXTRA_INCLUDE_AUDIO, settings.includeAudio)
+            putExtra(CastForegroundService.EXTRA_AUDIO_AAC, settings.audioCodec.preferAac)
         }
         ContextCompat.startForegroundService(this, intent)
     }

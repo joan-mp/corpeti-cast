@@ -19,10 +19,16 @@ enum class VideoCodecOption(val label: String, val isHevc: Boolean) {
     HEVC("H.265", true),
 }
 
+enum class AudioCodecOption(val label: String, val preferAac: Boolean) {
+    AAC("AAC-LC", true),
+    LPCM("LPCM", false),
+}
+
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
     val latency: LatencyPreset = LatencyPreset.BALANCED,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
+    val audioCodec: AudioCodecOption = AudioCodecOption.AAC,
     val bitrateMbps: Int = 12,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
@@ -35,6 +41,7 @@ class CastSettingsStore(context: Context) {
         val resName = prefs.getString("resolution", ResolutionPreset.P1080_60.name)
         val latName = prefs.getString("latency", LatencyPreset.BALANCED.name)
         val codecName = prefs.getString("codec", VideoCodecOption.H264.name)
+        val audioCodecName = prefs.getString("audio_codec", AudioCodecOption.AAC.name)
         return CastSettings(
             resolution = ResolutionPreset.entries.firstOrNull { it.name == resName }
                 ?: ResolutionPreset.P1080_60,
@@ -42,6 +49,8 @@ class CastSettingsStore(context: Context) {
                 ?: LatencyPreset.BALANCED,
             videoCodec = VideoCodecOption.entries.firstOrNull { it.name == codecName }
                 ?: VideoCodecOption.H264,
+            audioCodec = AudioCodecOption.entries.firstOrNull { it.name == audioCodecName }
+                ?: AudioCodecOption.AAC,
             bitrateMbps = prefs.getInt("bitrate_mbps", 12).coerceIn(6, 30),
             includeAudio = prefs.getBoolean("include_audio", true),
             lastDirectAddress = prefs.getString("last_direct_address", "") ?: "",
@@ -53,6 +62,7 @@ class CastSettingsStore(context: Context) {
             .putString("resolution", settings.resolution.name)
             .putString("latency", settings.latency.name)
             .putString("codec", settings.videoCodec.name)
+            .putString("audio_codec", settings.audioCodec.name)
             .putInt("bitrate_mbps", settings.bitrateMbps)
             .putBoolean("include_audio", settings.includeAudio)
             .putString("last_direct_address", settings.lastDirectAddress)

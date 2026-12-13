@@ -86,6 +86,7 @@ class CastForegroundService : Service() {
         const val EXTRA_PLAYOUT_MS = "playout_ms"
         const val EXTRA_SINK_LATENCY = "sink_latency"
         const val EXTRA_INCLUDE_AUDIO = "include_audio"
+        const val EXTRA_AUDIO_AAC = "audio_aac"
 
         private val _state = MutableStateFlow<CastUiState>(CastUiState.Idle)
         val state: StateFlow<CastUiState> = _state.asStateFlow()
@@ -102,6 +103,7 @@ class CastForegroundService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var mediaCodec: MediaCodec? = null
+    private var audioCodec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var audioRecord: AudioRecord? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -151,6 +153,7 @@ class CastForegroundService : Service() {
                 val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 20)
                 val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "low"
                 val includeAudio = intent.getBooleanExtra(EXTRA_INCLUDE_AUDIO, true)
+                val audioAac = intent.getBooleanExtra(EXTRA_AUDIO_AAC, true)
 
                 if (resultData == null || targetIp.isBlank()) {
                     _state.value = CastUiState.Error("Missing screen capture permission or TV IP.")
@@ -182,6 +185,7 @@ class CastForegroundService : Service() {
                     playoutMs = playoutMs,
                     sinkLatency = sinkLatency,
                     includeAudio = includeAudio,
+                    preferAac = audioAac,
                 )
             }
         }
@@ -207,6 +211,7 @@ class CastForegroundService : Service() {
         playoutMs: Int,
         sinkLatency: String,
         includeAudio: Boolean,
+        preferAac: Boolean,
     ) {
         running.set(true)
         _state.value = CastUiState.Connecting(deviceName, "Negotiating Miracast (WFD)…")
@@ -253,6 +258,7 @@ class CastForegroundService : Service() {
                     playoutDelayMs = playoutMs,
                     sinkLatencyMode = sinkLatency,
                     audioEnabled = wantAudio,
+                    audioAac = preferAac,
                 )
                 if (handle == 0L || !running.get()) {
                     val err = CorpetiNative.nativeGetLastError().ifBlank { "Connection to $deviceName failed" }
@@ -286,7 +292,7 @@ class CastForegroundService : Service() {
                 )
 
                 val audioStarted = if (wantAudio && neg.audioCodec != "none") {
-                    startAudioCapture(projection, handle)
+                    startAudioCapture(projection, handle, useAac = neg.audioCodec == "aac")
                 } else {
                     false
                 }
@@ -437,7 +443,11 @@ class CastForegroundService : Service() {
         }
     }
 
-    private fun startAudioCapture(projection: MediaProjection, handle: Long): Boolean {
+    private fun startAudioCapture(
+        projection: MediaProjection,
+        handle: Long,
+        useAac: Boolean,
+    ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return runCatching {
             val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
@@ -458,10 +468,14 @@ class CastForegroundService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT,
             ).coerceAtLeast(1920 * 4)
 
+            // Large internal ring buffer (>= 64 KB ~ 340 ms) prevents AudioFlinger capture overruns
+            // with zero added latency since we drain every 20 ms immediately.
+            val ringBytes = (minBuf * 8).coerceAtLeast(65_536)
+
             @Suppress("MissingPermission")
             val record = AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(ringBytes)
                 .setAudioPlaybackCaptureConfig(captureConfig)
                 .build()
 
@@ -473,22 +487,94 @@ class CastForegroundService : Service() {
             audioRecord = record
             record.startRecording()
 
-            audioThread = Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-                // 20 ms chunks (3840 bytes) match Android AudioFlinger's mixer cadence and halve JNI traffic;
-                // Rust slices them into exact 10 ms (1920 B) WFD LPCM PES packets.
-                val chunk = ByteArray(3840)
-                while (running.get()) {
-                    val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_BLOCKING)
-                    if (read > 0) {
-                        if (!CorpetiNative.nativePushAudioPcm(handle, chunk, read)) {
+            if (useAac) {
+                val aacFormat = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC,
+                    48_000,
+                    2,
+                ).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+                }
+                val aacEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                aacEnc.configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                aacEnc.start()
+                audioCodec = aacEnc
+
+                audioThread = Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    // 1024 stereo 16-bit samples = 4096 bytes = 1 exact AAC-LC frame (21.33 ms)!
+                    val pcmBuf = java.nio.ByteBuffer.allocateDirect(4096)
+                    val aacScratch = java.nio.ByteBuffer.allocateDirect(8192)
+                    val outInfo = MediaCodec.BufferInfo()
+                    var ptsUs = 0L
+                    try {
+                        while (running.get()) {
+                            pcmBuf.clear()
+                            val read = record.read(pcmBuf, 4096, AudioRecord.READ_BLOCKING)
+                            if (read <= 0) {
+                                if (read < 0) break
+                                continue
+                            }
+                            val inIdx = aacEnc.dequeueInputBuffer(10_000L)
+                            if (inIdx >= 0) {
+                                val inBuf = aacEnc.getInputBuffer(inIdx)
+                                if (inBuf != null) {
+                                    inBuf.clear()
+                                    pcmBuf.position(0)
+                                    pcmBuf.limit(read.coerceAtMost(inBuf.remaining()))
+                                    inBuf.put(pcmBuf)
+                                    aacEnc.queueInputBuffer(inIdx, 0, pcmBuf.limit(), ptsUs, 0)
+                                    ptsUs += (pcmBuf.limit().toLong() * 1_000_000L) / (48_000L * 4L)
+                                }
+                            }
+                            while (running.get()) {
+                                val outIdx = aacEnc.dequeueOutputBuffer(outInfo, 0L)
+                                if (outIdx < 0) break
+                                try {
+                                    val isCfg = (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                    val outBuf = aacEnc.getOutputBuffer(outIdx)
+                                    if (!isCfg && outBuf != null && outInfo.size > 0) {
+                                        val ok = if (outBuf.isDirect) {
+                                            CorpetiNative.nativePushAudioAac(handle, outBuf, outInfo.offset, outInfo.size)
+                                        } else if (outInfo.size <= aacScratch.capacity()) {
+                                            outBuf.position(outInfo.offset)
+                                            outBuf.limit(outInfo.offset + outInfo.size)
+                                            aacScratch.clear()
+                                            aacScratch.put(outBuf)
+                                            CorpetiNative.nativePushAudioAac(handle, aacScratch, 0, outInfo.size)
+                                        } else {
+                                            true
+                                        }
+                                        if (!ok) return@Thread
+                                    }
+                                } finally {
+                                    aacEnc.releaseOutputBuffer(outIdx, false)
+                                }
+                            }
+                        }
+                    } catch (e: IllegalStateException) {
+                        if (running.get()) Log.w(TAG, "AAC encoder stopped: ${e.message}")
+                    }
+                }, "corpeti-audio-aac").apply { start() }
+            } else {
+                audioThread = Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    val pcmBuf = java.nio.ByteBuffer.allocateDirect(3840) // 20 ms zero-copy DirectByteBuffer
+                    while (running.get()) {
+                        pcmBuf.clear()
+                        val read = record.read(pcmBuf, 3840, AudioRecord.READ_BLOCKING)
+                        if (read > 0) {
+                            if (!CorpetiNative.nativePushAudioDirect(handle, pcmBuf, 0, read)) {
+                                break
+                            }
+                        } else if (read < 0) {
                             break
                         }
-                    } else if (read < 0) {
-                        break
                     }
-                }
-            }, "corpeti-audio-cap").apply { start() }
+                }, "corpeti-audio-lpcm").apply { start() }
+            }
             true
         }.getOrElse {
             Log.w(TAG, "AudioPlaybackCapture unavailable: ${it.message}")
@@ -551,9 +637,14 @@ class CastForegroundService : Service() {
         statsThread = null
 
         runCatching { audioRecord?.stop() }
+        runCatching { audioThread?.join(300) }
         runCatching { audioRecord?.release() }
         audioRecord = null
         audioThread = null
+
+        runCatching { audioCodec?.stop() }
+        runCatching { audioCodec?.release() }
+        audioCodec = null
 
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null

@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.corpeti.cast.R
+import dev.corpeti.cast.data.AudioCodecOption
 import dev.corpeti.cast.data.CastSettings
 import dev.corpeti.cast.data.LatencyPreset
 import dev.corpeti.cast.data.ResolutionPreset
@@ -222,6 +223,9 @@ fun CastScreen(
                         val st = castState.stats
                         if (st != null && st.fps > 0.5) {
                             append(String.format(" · %.0f fps · %.1f Mbps", st.fps, st.videoBitrateKbps / 1000.0))
+                            if (castState.audioActive && st.audioBitrateKbps > 1.0) {
+                                append(String.format(" · Audio %.0f kbps", st.audioBitrateKbps))
+                            }
                         }
                     }
                     StatusCard(
@@ -568,7 +572,7 @@ private fun AdvancedSettingsSheet(
                     style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                 )
                 Text(
-                    text = "48 kHz LPCM · 0 ms latency",
+                    text = if (settings.audioCodec == AudioCodecOption.AAC) "AAC-LC 192 kbps · smooth Wi-Fi" else "48 kHz LPCM · 0 ms uncompressed",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -577,6 +581,20 @@ private fun AdvancedSettingsSheet(
                 checked = settings.includeAudio,
                 onCheckedChange = { onUpdateSettings(settings.copy(includeAudio = it)) },
             )
+        }
+        if (settings.includeAudio) {
+            Spacer(Modifier.height(10.dp))
+            SettingLabel("Audio Codec")
+            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                AudioCodecOption.entries.forEachIndexed { idx, option ->
+                    SegmentedButton(
+                        selected = settings.audioCodec == option,
+                        onClick = { onUpdateSettings(settings.copy(audioCodec = option)) },
+                        shape = SegmentedButtonDefaults.itemShape(idx, AudioCodecOption.entries.size),
+                        label = { Text(option.label) },
+                    )
+                }
+            }
         }
 
         Spacer(Modifier.height(14.dp))

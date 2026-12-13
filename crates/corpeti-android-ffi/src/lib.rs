@@ -72,6 +72,7 @@ struct VideoPacket {
 }
 
 struct AudioPacket {
+    codec: AudioCodec,
     data: Vec<u8>,
     samples_per_channel: u32,
 }
@@ -161,6 +162,8 @@ pub struct SessionStats {
     pub fps: f64,
     pub video_bitrate_kbps: f64,
     pub audio_bitrate_kbps: f64,
+    pub audio_drops: u64,
+    pub audio_jumps: u64,
     pub pace_latency_us: u64,
     pub m13_idr_requests: u64,
     pub socket_eagain_events: u64,
@@ -213,6 +216,7 @@ impl AndroidCastSession {
         playout_delay_ms: u32,
         sink_latency_mode: &str,
         audio_enabled: bool,
+        prefer_aac: bool,
     ) -> Result<Self> {
         let ip: IpAddr = target_ip
             .trim()
@@ -227,7 +231,11 @@ impl AndroidCastSession {
         let playout_offset_90k = cfg.playout_offset_90k();
 
         let metrics = AtomicPipelineMetrics::new_shared(bitrate_kbps);
-        let preferred_audio = AudioCodec::Lpcm48k;
+        let preferred_audio = if prefer_aac {
+            AudioCodec::AacLc48k
+        } else {
+            AudioCodec::Lpcm48k
+        };
         let friendly = if source_device_name.trim().is_empty() {
             "Corpeti Cast Android"
         } else {
@@ -314,10 +322,13 @@ impl AndroidCastSession {
             height: neg.video.height,
             fps: neg.video.fps,
             video_codec: if video_hevc { "hevc".into() } else { "h264".into() },
-            audio_codec: if audio_enabled {
-                neg.audio.codec.to_string()
-            } else {
+            audio_codec: if !audio_enabled {
                 "none".into()
+            } else {
+                match neg.audio.codec {
+                    AudioCodec::AacLc48k => "aac".into(),
+                    AudioCodec::Lpcm48k => "lpcm".into(),
+                }
             },
             sink_rtp_addr: neg.sink_rtp_addr.to_string(),
             sink_latency_mode: neg.sink_latency_mode.map(|s| s.to_string()),
@@ -364,8 +375,6 @@ impl AndroidCastSession {
                 tokio::select! {
                     res = &mut teardown_rx => {
                         active_rtsp.request_teardown().await;
-                        // Give RTSP writer task a brief moment to flush M8 TEARDOWN over TCP
-                        tokio::time::sleep(Duration::from_millis(120)).await;
                         if let Ok(done_tx) = res {
                             let _ = done_tx.send(());
                         }
@@ -450,6 +459,7 @@ impl AndroidCastSession {
                         let pcr = now_90k();
                         let target_pts = pcr.wrapping_add(audio_offset_90k);
                         let step_90k = aframe.duration_90k().max(150);
+                        let prev_cursor = *audio_pts_cursor;
                         let Some(apts) = next_audio_pts(
                             audio_pts_cursor,
                             target_pts,
@@ -457,15 +467,20 @@ impl AndroidCastSession {
                             audio_rx.len(),
                             audio_offset_90k,
                         ) else {
+                            pump_metrics.audio_pts_drops.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
+                        if let Some(expected) = prev_cursor {
+                            if apts != expected {
+                                pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         audio_ts_buf.clear();
-                        muxer.mux_audio_with_pcr(
-                            AudioPayload::Lpcm48kS16Le(&aframe.data),
-                            apts,
-                            pcr,
-                            audio_ts_buf,
-                        );
+                        let payload = match aframe.codec {
+                            AudioCodec::Lpcm48k => AudioPayload::Lpcm48kS16Le(&aframe.data),
+                            AudioCodec::AacLc48k => AudioPayload::AacAdts(&aframe.data),
+                        };
+                        muxer.mux_audio_with_pcr(payload, apts, pcr, audio_ts_buf);
                         pump_metrics.record_audio_frame(aframe.data.len());
                         rtp.send_ts_immediate(audio_ts_buf, pcr as u32)?;
                     }
@@ -656,12 +671,14 @@ impl AndroidCastSession {
         while acc.len() >= 1920 {
             let chunk: Vec<u8> = acc.drain(..1920).collect();
             let apkt = AudioPacket {
+                codec: AudioCodec::Lpcm48k,
                 data: chunk,
                 samples_per_channel: 480,
             };
             match self.audio_tx.try_send(apkt) {
                 Ok(()) => {}
                 Err(crossbeam_channel::TrySendError::Full(f)) => {
+                    self.metrics.audio_channel_drops.fetch_add(1, Ordering::Relaxed);
                     let _ = self.audio_rx_for_drop.try_recv();
                     let _ = self.audio_tx.try_send(f);
                 }
@@ -669,6 +686,50 @@ impl AndroidCastSession {
             }
         }
         true
+    }
+
+    /// Accepts a raw AAC-LC 48 kHz stereo access unit from Android `MediaCodec("audio/mp4a-latm")`,
+    /// wraps it with an ISO 14496-3 7-byte ADTS header (unless already ADTS-framed), and enqueues it.
+    pub fn push_audio_aac(&self, raw_aac: &[u8]) -> bool {
+        if self.stop_flag.load(Ordering::Relaxed) || raw_aac.is_empty() {
+            return false;
+        }
+        let has_adts = raw_aac.len() >= 7 && raw_aac[0] == 0xFF && (raw_aac[1] & 0xF0) == 0xF0;
+        let data = if has_adts {
+            raw_aac.to_vec()
+        } else {
+            let frame_len = raw_aac.len() + 7;
+            if frame_len >= 8192 {
+                return true;
+            }
+            let mut out = Vec::with_capacity(frame_len);
+            // ADTS header: MPEG-4 (ID=0), Layer 0, protection_absent=1,
+            // AAC-LC (profile-1=1), 48 kHz (freq_idx=3), stereo (chan_cfg=2)
+            out.push(0xFF);
+            out.push(0xF1);
+            out.push(0x4C); // (1 << 6) | (3 << 2) | (2 >> 2)
+            out.push(0x80 | ((frame_len >> 11) as u8 & 0x03));
+            out.push(((frame_len >> 3) & 0xFF) as u8);
+            out.push((((frame_len & 0x07) << 5) as u8) | 0x1F);
+            out.push(0xFC);
+            out.extend_from_slice(raw_aac);
+            out
+        };
+        let apkt = AudioPacket {
+            codec: AudioCodec::AacLc48k,
+            data,
+            samples_per_channel: 1024, // 1024 samples @ 48 kHz = 1920 ticks (21.33 ms)
+        };
+        match self.audio_tx.try_send(apkt) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(f)) => {
+                self.metrics.audio_channel_drops.fetch_add(1, Ordering::Relaxed);
+                let _ = self.audio_rx_for_drop.try_recv();
+                let _ = self.audio_tx.try_send(f);
+                true
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        }
     }
 
     pub fn poll_event(&self) -> i32 {
@@ -687,6 +748,9 @@ impl AndroidCastSession {
             fps: snap.video_fps,
             video_bitrate_kbps: snap.video_bitrate_kbps,
             audio_bitrate_kbps: snap.audio_bitrate_kbps,
+            audio_drops: self.metrics.audio_channel_drops.load(Ordering::Relaxed)
+                + self.metrics.audio_pts_drops.load(Ordering::Relaxed),
+            audio_jumps: self.metrics.audio_pts_reanchors.load(Ordering::Relaxed),
             pace_latency_us: snap.pace_latency_us,
             m13_idr_requests: snap.m13_idr_requests,
             socket_eagain_events: snap.socket_eagain_events,
@@ -703,7 +767,7 @@ impl AndroidCastSession {
             if let Some(tx) = td {
                 let (done_tx, done_rx) = tokio::sync::oneshot::channel();
                 if tx.send(done_tx).is_ok() {
-                    let _ = tokio::time::timeout(Duration::from_millis(400), done_rx).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(1600), done_rx).await;
                 }
             }
             if let Some(stream) = ms {
@@ -753,6 +817,7 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeSt
     playout_delay_ms: jint,
     sink_latency_mode: JString,
     audio_enabled: jboolean,
+    audio_aac: jboolean,
 ) -> jlong {
     let res = (|| -> Result<Box<AndroidCastSession>> {
         let ip = jstr_to_string(&mut env, target_ip)?;
@@ -770,6 +835,7 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeSt
             playout_delay_ms.clamp(20, 500) as u32,
             &lat_mode,
             audio_enabled != 0,
+            audio_aac != 0,
         )?;
         Ok(Box::new(session))
     })();
@@ -904,6 +970,70 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePu
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushAudioDirect(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+) -> jboolean {
+    if handle == 0 || length <= 0 || offset < 0 {
+        return JNI_FALSE;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&buffer) else {
+        return JNI_FALSE;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&buffer) else {
+        return JNI_FALSE;
+    };
+    let start = offset as usize;
+    let len = length as usize;
+    if start.saturating_add(len) > cap {
+        return JNI_FALSE;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_audio_pcm(slice) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushAudioAac(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+) -> jboolean {
+    if handle == 0 || length <= 0 || offset < 0 {
+        return JNI_FALSE;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&buffer) else {
+        return JNI_FALSE;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&buffer) else {
+        return JNI_FALSE;
+    };
+    let start = offset as usize;
+    let len = length as usize;
+    if start.saturating_add(len) > cap {
+        return JNI_FALSE;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_audio_aac(slice) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePollEvent(
     _env: JNIEnv,
     _class: JClass,
@@ -1006,6 +1136,7 @@ mod tests {
             20,
             "low",
             true,
+            false,
         )
         .expect("start android session");
 
@@ -1045,5 +1176,80 @@ mod tests {
         assert!(sink_res.all_idrs_have_sps_pps, "all IDRs must carry SPS+PPS");
         assert!(sink_res.all_frames_have_aud, "all frames must carry AUD");
         assert_eq!(sink_res.sps_profile_idc, Some(100), "High profile SPS delivered");
+    }
+
+    #[test]
+    fn android_ffi_session_streams_h264_and_aac_with_clean_m5_m8_teardown() {
+        let rt = runtime();
+        let sink_stop = Arc::new(AtomicBool::new(false));
+        let sink_stop_w = sink_stop.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let sink_cfg = MiracastSinkConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            mice_port: 0,
+            rtp_port: 0,
+            dump_ts_path: None,
+            max_duration: Some(Duration::from_secs(6)),
+            trigger_m13_after: None,
+        };
+        let sink_handle =
+            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+
+        let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
+
+        let session = AndroidCastSession::start(
+            "127.0.0.1",
+            mice_addr.port(),
+            "Pixel AAC Test",
+            1920,
+            1080,
+            60,
+            false,
+            18_000,
+            20,
+            "low",
+            true,
+            true, // prefer AAC-LC
+        )
+        .expect("start android AAC session");
+
+        assert_eq!(session.negotiated.audio_codec, "aac");
+
+        let codec_cfg: &[u8] = &[
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27,
+            0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
+            0x60, 0xC6, 0x58,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+        ];
+        let idr_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
+        let p_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C, 0x41, 0xFF];
+        // Synthetic raw AAC-LC access unit payload (Rust wraps it with 7-byte ADTS header)
+        let raw_aac_au = vec![0x21u8; 256];
+
+        assert!(session.push_video_au(codec_cfg, 0, false, true));
+        for i in 0..12u64 {
+            let is_idr = i == 0 || i == 6;
+            let nal = if is_idr { idr_nal } else { p_nal };
+            assert!(session.push_video_au(nal, (i + 1) * 16_667, is_idr, false));
+            assert!(session.push_audio_aac(&raw_aac_au));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        // Verify clean WFD §6.1.12 M5 -> M8 -> 200 OK teardown completes rapidly (< 500 ms)
+        // WITHOUT waiting for the 1200 ms timeout or tripping sink_stop manually first!
+        let td_start = Instant::now();
+        session.stop();
+        let td_elapsed = td_start.elapsed();
+        assert!(
+            td_elapsed < Duration::from_millis(600),
+            "M5->M8 teardown should complete promptly via sink M8 TEARDOWN, took {:?}",
+            td_elapsed
+        );
+
+        let sink_res = rt.block_on(sink_handle).unwrap().expect("sink ran");
+        assert!(sink_res.video_frames_received >= 5, "sink should receive video frames");
+        assert!(sink_res.audio_aac_packets >= 5, "sink should receive ADTS AAC-LC packets");
+        assert_eq!(sink_res.audio_lpcm_packets, 0, "should not emit LPCM when AAC negotiated");
+        assert_eq!(sink_res.ts_cc_errors, 0, "zero MPEG-TS continuity errors");
     }
 }

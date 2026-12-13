@@ -20,6 +20,8 @@ data class SessionStats(
     val fps: Double,
     val videoBitrateKbps: Double,
     val audioBitrateKbps: Double,
+    val audioDrops: Long,
+    val audioJumps: Long,
     val paceLatencyUs: Long,
     val m13IdrRequests: Long,
     val socketEagainEvents: Long,
@@ -59,6 +61,7 @@ object CorpetiNative {
         playoutDelayMs: Int,
         sinkLatencyMode: String,
         audioEnabled: Boolean,
+        audioAac: Boolean,
     ): Long
 
     @JvmStatic
@@ -96,6 +99,22 @@ object CorpetiNative {
     ): Boolean
 
     @JvmStatic
+    external fun nativePushAudioDirect(
+        handle: Long,
+        buffer: ByteBuffer,
+        offset: Int,
+        length: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativePushAudioAac(
+        handle: Long,
+        buffer: ByteBuffer,
+        offset: Int,
+        length: Int,
+    ): Boolean
+
+    @JvmStatic
     external fun nativePollEvent(handle: Long): Int
 
     @JvmStatic
@@ -128,6 +147,8 @@ object CorpetiNative {
             fps = obj.optDouble("fps", 0.0),
             videoBitrateKbps = obj.optDouble("video_bitrate_kbps", 0.0),
             audioBitrateKbps = obj.optDouble("audio_bitrate_kbps", 0.0),
+            audioDrops = obj.optLong("audio_drops", 0L),
+            audioJumps = obj.optLong("audio_jumps", 0L),
             paceLatencyUs = obj.optLong("pace_latency_us", 0L),
             m13IdrRequests = obj.optLong("m13_idr_requests", 0L),
             socketEagainEvents = obj.optLong("socket_eagain_events", 0L),
