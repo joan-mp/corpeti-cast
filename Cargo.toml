@@ -14,7 +14,9 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["corpeti-cast"]
+repository = "https://github.com/joan-mp/corpeti-cast"
+homepage = "https://github.com/joan-mp/corpeti-cast"
+authors = ["Corpeti Cast Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"

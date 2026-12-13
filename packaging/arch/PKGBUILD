@@ -4,7 +4,7 @@ pkgver=0.1.0.r0.g0000000
 pkgrel=1
 pkgdesc="AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux"
 arch=('x86_64' 'aarch64')
-url="https://github.com/corpeti/corpeti-cast"
+url="https://github.com/joan-mp/corpeti-cast"
 license=('MIT' 'Apache-2.0')
 depends=(
     'gstreamer'

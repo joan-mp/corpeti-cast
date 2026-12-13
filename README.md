@@ -1,5 +1,9 @@
 # Corpeti Cast
 
+[![CI](https://github.com/joan-mp/corpeti-cast/actions/workflows/ci.yml/badge.svg)](https://github.com/joan-mp/corpeti-cast/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/joan-mp/corpeti-cast)](https://github.com/joan-mp/corpeti-cast/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 **AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux, built in Rust with native GNOME integration.**
 
 Designed to turn a Miracast TV into a genuinely usable wireless secondary monitor — with hardware zero-copy DMA-BUF encoding, a bespoke pure-Rust MPEG-TS/RTP pipeline, native GNOME Display Settings integration, and native PipeWire system volume picker audio.

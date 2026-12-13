@@ -46,7 +46,7 @@ Architecture: ${ARCH}
 Maintainer: Corpeti Cast Contributors <dev@corpeti.dev>
 Depends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-pipewire, pulseaudio-utils, libgtk-4-1, libadwaita-1-0, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
 Recommends: gnome-shell
-Homepage: https://github.com/corpeti/corpeti-cast
+Homepage: https://github.com/joan-mp/corpeti-cast
 Description: Ultra-low-latency Miracast wireless display caster for Linux
  AirPlay-grade Miracast (WFD R1/R2 + MS-MICE) caster built in Rust with
  zero-copy VA-API DMA-BUF encoding, native GNOME Wayland virtual monitor,

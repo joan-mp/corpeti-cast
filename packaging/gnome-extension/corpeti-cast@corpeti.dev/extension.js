@@ -11,7 +11,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-const PROJECT_URL = 'https://github.com/corpeti/corpeti-cast';
+const PROJECT_URL = 'https://github.com/joan-mp/corpeti-cast';
 
 function resolveBin(name) {
     const inPath = GLib.find_program_in_path(name);

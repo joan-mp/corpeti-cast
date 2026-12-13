@@ -26,7 +26,7 @@ Version:        ${VERSION}
 Release:        1
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 License:        MIT OR Apache-2.0
-URL:            https://github.com/corpeti/corpeti-cast
+URL:            https://github.com/joan-mp/corpeti-cast
 
 Requires:       gstreamer1
 Requires:       gstreamer1-plugins-base
