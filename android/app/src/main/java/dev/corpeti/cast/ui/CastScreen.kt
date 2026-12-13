@@ -554,8 +554,8 @@ private fun AdvancedSettingsSheet(
         Slider(
             value = settings.bitrateMbps.toFloat(),
             onValueChange = { onUpdateSettings(settings.copy(bitrateMbps = it.roundToInt())) },
-            valueRange = 6f..30f,
-            steps = 11,
+            valueRange = 4f..24f,
+            steps = 9,
         )
         Spacer(Modifier.height(8.dp))
 

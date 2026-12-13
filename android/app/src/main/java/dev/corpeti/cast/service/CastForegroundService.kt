@@ -149,11 +149,11 @@ class CastForegroundService : Service() {
                 val reqHeight = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 val reqFps = intent.getIntExtra(EXTRA_FPS, 60)
                 val useHevc = intent.getBooleanExtra(EXTRA_HEVC, false)
-                val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 18)
-                val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 20)
-                val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "low"
+                val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 6)
+                val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 100)
+                val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "normal"
                 val includeAudio = intent.getBooleanExtra(EXTRA_INCLUDE_AUDIO, true)
-                val audioAac = intent.getBooleanExtra(EXTRA_AUDIO_AAC, true)
+                val audioAac = intent.getBooleanExtra(EXTRA_AUDIO_AAC, false)
 
                 if (resultData == null || targetIp.isBlank()) {
                     _state.value = CastUiState.Error("Missing screen capture permission or TV IP.")
@@ -378,9 +378,11 @@ class CastForegroundService : Service() {
                     }
                     setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                     if (!useHevc) {
+                        // Constrained Baseline eliminates High-profile CABAC/8x8/MMCO quirks
+                        // that can trigger repeated M13 IDR resets on LG webOS decoders.
                         setInteger(
                             MediaFormat.KEY_PROFILE,
-                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline
                         )
                         setInteger(
                             MediaFormat.KEY_LEVEL,

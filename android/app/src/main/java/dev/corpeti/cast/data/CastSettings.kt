@@ -28,8 +28,8 @@ data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
     val latency: LatencyPreset = LatencyPreset.SMOOTH,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
-    val audioCodec: AudioCodecOption = AudioCodecOption.AAC,
-    val bitrateMbps: Int = 8,
+    val audioCodec: AudioCodecOption = AudioCodecOption.LPCM,
+    val bitrateMbps: Int = 6,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
@@ -38,7 +38,7 @@ class CastSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("corpeti_cast_prefs", Context.MODE_PRIVATE)
 
     companion object {
-        private const val PREFS_VERSION = 3
+        private const val PREFS_VERSION = 4
     }
 
     fun load(): CastSettings {
@@ -51,7 +51,7 @@ class CastSettingsStore(context: Context) {
         val resName = prefs.getString("resolution", ResolutionPreset.P1080_60.name)
         val latName = prefs.getString("latency", LatencyPreset.SMOOTH.name)
         val codecName = prefs.getString("codec", VideoCodecOption.H264.name)
-        val audioCodecName = prefs.getString("audio_codec", AudioCodecOption.AAC.name)
+        val audioCodecName = prefs.getString("audio_codec", AudioCodecOption.LPCM.name)
         return CastSettings(
             resolution = ResolutionPreset.entries.firstOrNull { it.name == resName }
                 ?: ResolutionPreset.P1080_60,
@@ -60,8 +60,8 @@ class CastSettingsStore(context: Context) {
             videoCodec = VideoCodecOption.entries.firstOrNull { it.name == codecName }
                 ?: VideoCodecOption.H264,
             audioCodec = AudioCodecOption.entries.firstOrNull { it.name == audioCodecName }
-                ?: AudioCodecOption.AAC,
-            bitrateMbps = prefs.getInt("bitrate_mbps", 8).coerceIn(4, 30),
+                ?: AudioCodecOption.LPCM,
+            bitrateMbps = prefs.getInt("bitrate_mbps", 6).coerceIn(4, 24),
             includeAudio = prefs.getBoolean("include_audio", true),
             lastDirectAddress = lastAddr,
         )
