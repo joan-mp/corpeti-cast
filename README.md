@@ -20,7 +20,7 @@ See [PERFORMANCE_STUDY.md](PERFORMANCE_STUDY.md) for the full bottleneck analysi
   - **MS-MICE (Miracast over Infrastructure)** via mDNS (`_display._tcp.local`) + TCP 7250 binary TLV signaling — cast over existing 5GHz/6GHz Wi-Fi or Ethernet with zero Wi-Fi disconnection!
   - **Chromecast / Google TV Discovery** (`_googlecast._tcp.local`) plugged into the modular `DiscoveryProvider` trait.
 - **Native System Display Integration**:
-  - **Extend Mode**: Uses `org.gnome.Mutter.ScreenCast.RecordVirtual` + `DisplayConfig` to create a **real virtual monitor** detected directly in **GNOME Settings -> Displays** (with Left/Right/Above/Below placement, 1080p60/1440p60, and HiDPI scaling). Automatically falls back to XDG Desktop Portal on KDE/Hyprland/Sway.
+  - **Extend Mode**: Uses `org.gnome.Mutter.ScreenCast.RecordVirtual` + `DisplayConfig` to create a **real virtual monitor** detected directly in **GNOME Settings -> Displays** (with Left/Right/Above/Below placement, 1080p60/1440p60, and HiDPI scaling). Automatically falls back to XDG Desktop Portal on KDE/Hyprland/Sway. With the Dash to Panel extension enabled, the virtual monitor gets the same panel layout as your primary monitor for the duration of the cast; without it, nothing is changed.
   - **Mirror Mode**: Direct zero-copy physical monitor capture.
   - **Single Window Private Mode**: Streams ONLY a chosen application window (hiding desktop, notifications, and notes).
 - **Live-Switchable PipeWire Audio Routing**:

@@ -11,6 +11,7 @@
 //!    - Works on KDE Plasma, Hyprland, Sway, Cosmic, etc. with `persist_mode=2` permission caching.
 
 use anyhow::{anyhow, bail, Context, Result};
+use crate::dash_to_panel;
 use corpeti_core::{DisplayMode, MonitorInfo, MonitorPosition};
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -62,9 +63,51 @@ pub struct DisplayCaptureHandle {
     session_closed: Arc<AtomicBool>,
     closed_notify: Arc<Notify>,
     closed_watcher: Option<JoinHandle<()>>,
+    /// Dash to Panel IDs of virtual monitors that existed before our `RecordVirtual`
+    /// (`None` when no virtual monitor was created or the layout could not be read).
+    virtual_ids_before: Option<Vec<String>>,
+    /// Our virtual monitor's Dash to Panel ID, while its panel layout entry exists.
+    panel_layout_id: Option<String>,
 }
 
 impl DisplayCaptureHandle {
+    /// Gives the virtual monitor the user's Dash to Panel layout (see `dash_to_panel`).
+    /// A no-op without Dash to Panel; never fails the cast.
+    pub async fn adopt_desktop_panel_layout(&mut self) {
+        let Some(before) = self.virtual_ids_before.clone() else { return };
+        let conn = match &self.dbus_conn {
+            Some(c) => c.clone(),
+            None => return,
+        };
+        if !dash_to_panel_enabled(&conn).await {
+            debug!("Dash to Panel not enabled; leaving panel settings alone");
+            return;
+        }
+        // The monitor normally exists already; allow Mutter a moment if not.
+        for _ in 0..8 {
+            if let Ok(monitors) = dash_to_panel_monitors(&conn).await {
+                let ids = dash_to_panel::monitor_ids(&monitors);
+                if let Some(id) = ids
+                    .into_iter()
+                    .find(|i| i.starts_with(dash_to_panel::VIRTUAL_ID_PREFIX) && !before.contains(i))
+                {
+                    let id_c = id.clone();
+                    let _ = tokio::task::spawn_blocking(move || dash_to_panel::adopt(&monitors, &id_c)).await;
+                    self.panel_layout_id = Some(id);
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        debug!("Dash to Panel: virtual monitor not found in the display layout");
+    }
+
+    fn release_panel_layout_blocking(&mut self) {
+        if let Some(id) = self.panel_layout_id.take() {
+            dash_to_panel::release(&id);
+        }
+    }
+
     /// Returns true if Mutter or XDG Portal closed/revoked the screencast session externally.
     pub fn is_closed(&self) -> bool {
         self.session_closed.load(Ordering::Acquire)
@@ -99,6 +142,10 @@ impl DisplayCaptureHandle {
             }
         }
         self.dbus_conn = None;
+        // After Stop, so the panel on the departing monitor is never rebuilt with defaults.
+        if let Some(id) = self.panel_layout_id.take() {
+            let _ = tokio::task::spawn_blocking(move || dash_to_panel::release(&id)).await;
+        }
     }
 }
 
@@ -111,7 +158,53 @@ impl Drop for DisplayCaptureHandle {
         // and remove the virtual monitor cleanly even on unexpected exit!
         let _ = self.dbus_conn.take();
         let _ = self.session_path.take();
+        self.release_panel_layout_blocking();
     }
+}
+
+/// True when GNOME Shell reports Dash to Panel as enabled and running (state 1).
+async fn dash_to_panel_enabled(conn: &Connection) -> bool {
+    let Ok(proxy) = Proxy::new(
+        conn,
+        "org.gnome.Shell.Extensions",
+        "/org/gnome/Shell/Extensions",
+        "org.gnome.Shell.Extensions",
+    )
+    .await
+    else {
+        return false;
+    };
+    let info: HashMap<String, OwnedValue> =
+        match proxy.call("GetExtensionInfo", &(dash_to_panel::EXTENSION_UUID,)).await {
+            Ok(i) => i,
+            Err(_) => return false,
+        };
+    info.get("state")
+        .and_then(|v| f64::try_from(v).ok())
+        .is_some_and(|s| s == 1.0)
+}
+
+/// Logical monitors in Mutter's order, described the way Dash to Panel identifies them.
+async fn dash_to_panel_monitors(conn: &Connection) -> Result<Vec<dash_to_panel::LogicalMonitorSpec>> {
+    let dc = Proxy::new(conn, MUTTER_DC_SERVICE, MUTTER_DC_PATH, MUTTER_DC_IFACE).await?;
+    #[allow(clippy::type_complexity)]
+    let (_serial, _monitors, logical_monitors, _props): (
+        u32,
+        Vec<(
+            (String, String, String, String),
+            Vec<(String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>)>,
+            HashMap<String, OwnedValue>,
+        )>,
+        Vec<(i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>)>,
+        HashMap<String, OwnedValue>,
+    ) = dc.call("GetCurrentState", &()).await?;
+    Ok(logical_monitors
+        .into_iter()
+        .filter_map(|(_, _, _, _, primary, mons, _)| {
+            let (connector, vendor, _product, serial) = mons.into_iter().next()?;
+            Some(dash_to_panel::LogicalMonitorSpec { connector, vendor, serial, primary })
+        })
+        .collect())
 }
 
 /// Manages monitor enumeration, Mutter virtual monitors, DisplayConfig layout, and Portal fallback.
@@ -235,6 +328,7 @@ impl DisplayManager {
 
         let session = Proxy::new(&conn, MUTTER_SC_SERVICE, session_path.as_str(), MUTTER_SC_SESSION_IFACE).await?;
 
+        let mut virtual_ids_before: Option<Vec<String>> = None;
         let (stream_path, virtual_created, hw_virtual_connector) = match mode {
             DisplayMode::Extend {
                 width,
@@ -273,6 +367,11 @@ impl DisplayManager {
                     );
                     (sp, false, Some(hw_conn))
                 } else {
+                    // Remember existing virtual monitors so ours can be told apart later.
+                    virtual_ids_before = dash_to_panel_monitors(&conn)
+                        .await
+                        .ok()
+                        .map(|m| dash_to_panel::monitor_ids(&m));
                     // PRIORITY 2: Native Mutter `RecordVirtual` (zero kernel config needed)
                     let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
                     opts.insert("cursor-mode", Value::from(1u32));
@@ -363,6 +462,8 @@ impl DisplayManager {
             session_closed,
             closed_notify,
             closed_watcher: Some(closed_watcher),
+            virtual_ids_before: if virtual_created { virtual_ids_before } else { None },
+            panel_layout_id: None,
         })
     }
 
@@ -620,6 +721,8 @@ impl DisplayManager {
             session_closed,
             closed_notify,
             closed_watcher: Some(closed_watcher),
+            virtual_ids_before: None,
+            panel_layout_id: None,
         })
     }
 }

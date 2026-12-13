@@ -861,6 +861,11 @@ async fn run_cast_session(
         );
         *engine.state.write() = streaming_state.clone();
 
+        // Keep the user's panel layout on the virtual monitor (no-op without Dash to Panel).
+        if let Some(dh) = display_handle.as_mut() {
+            dh.adopt_desktop_panel_layout().await;
+        }
+
         // 9. Live Supervisor, 1-Second Telemetry Summary & Adaptive Bitrate Loop
         let mut sampler = TelemetrySampler::new_with_memory_path(
             encoder_name,
@@ -1135,6 +1140,9 @@ async fn run_cast_session(
                                             let old_dh = display_handle.replace(new_dh);
                                             if let Some(mut odh) = old_dh {
                                                 odh.stop().await;
+                                            }
+                                            if let Some(dh) = display_handle.as_mut() {
+                                                dh.adopt_desktop_panel_layout().await;
                                             }
 
                                             config.display_mode = new_mode;

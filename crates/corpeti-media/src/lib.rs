@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod dash_to_panel;
 pub mod diag;
 pub mod display;
 pub mod encoder;
