@@ -1,0 +1,682 @@
+//! `corpeti-cast` — Ultra-low-latency Linux Miracast CLI (controls `corpeti-castd`, runs standalone casts,
+//! diagnostics, built-in Miracast Sink simulator, and full end-to-end benchmarks).
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use corpeti_core::{
+    AudioCodec, AudioRoutingMode, CastDevice, SinkLatencyMode, CastSessionConfig, DaemonRequest, DaemonResponse,
+    DisplayMode, MonitorPosition, QualityPreset, SessionState, VideoCodec, VideoEncodeConfig,
+};
+use corpeti_daemon::{CastEngine, DaemonClient};
+use corpeti_media::{collect_diagnostics, launch_presentation_on_tv, DisplayManager};
+use corpeti_sink::{run_full_benchmark_suite, run_sink_simulator, MiracastSinkConfig};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "corpeti-cast",
+    version,
+    about = "Ultra-low-latency universal Miracast (WFD + MICE) caster for Linux"
+)]
+struct Cli {
+    /// Optional custom daemon Unix socket path
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Extend,
+    Mirror,
+    Window,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum VideoCodecArg {
+    H264,
+    Hevc,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToggleArg {
+    On,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PositionArg {
+    Right,
+    Left,
+    Above,
+    Below,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AudioArg {
+    Tv,
+    Local,
+    Virtual,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AudioCodecArg {
+    Lpcm,
+    Aac,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PresetArg {
+    UltraLowLatency,
+    CrispText,
+    Pro1440p60,
+    Compat720p60,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Inspect GPU VA-API zero-copy, Mutter virtual monitor, PipeWire, and Wi-Fi P2P readiness
+    Diag,
+    /// List active physical and virtual monitors
+    Monitors,
+    /// Scan for Miracast TVs (Wi-Fi Direct P2P + LAN MS-MICE in parallel)
+    Scan {
+        #[arg(short, long, default_value_t = 5)]
+        duration: u64,
+        /// Output machine-readable JSON (used by GNOME Quick Settings extension)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cast to a discovered TV (by name/ID) or direct IP[:port]
+    Cast {
+        /// Device ID, partial name, or IP[:port] (default MICE port 7250)
+        target: String,
+        #[arg(long, value_enum, default_value_t = ModeArg::Extend)]
+        mode: ModeArg,
+        #[arg(long, value_enum, default_value_t = PositionArg::Right)]
+        position: PositionArg,
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// Physical monitor connector to mirror when --mode mirror (e.g. eDP-1)
+        #[arg(long)]
+        connector: Option<String>,
+        #[arg(long, value_enum, default_value_t = AudioArg::Tv)]
+        audio: AudioArg,
+        #[arg(long, value_enum, default_value_t = AudioCodecArg::Lpcm)]
+        audio_codec: AudioCodecArg,
+        #[arg(long, value_enum, default_value_t = VideoCodecArg::H264)]
+        video_codec: VideoCodecArg,
+        #[arg(long, value_enum, default_value_t = PresetArg::UltraLowLatency)]
+        preset: PresetArg,
+        /// Override target video bitrate in kbps (e.g. 20000 = 20 Mbps)
+        #[arg(long)]
+        bitrate: Option<u32>,
+        /// Disable adaptive bitrate lowering on repeated M13 IDR requests (useful for benchmarks)
+        #[arg(long)]
+        no_abr: bool,
+        /// Optional WPS PIN for Wi-Fi Direct TVs requiring PIN pairing
+        #[arg(long)]
+        pin: Option<String>,
+        /// Use synthetic 1080p60 test video/audio instead of desktop capture
+        #[arg(long)]
+        synthetic: bool,
+        /// Run in foreground standalone mode (without needing corpeti-castd)
+        #[arg(long)]
+        standalone: bool,
+        /// How far video/audio PTS leads the PCR, in ms (30–500). Lower = less TV-side delay,
+        /// but frames that arrive after their PTS may be dropped by the TV.
+        #[arg(long, default_value_t = corpeti_core::DEFAULT_PLAYOUT_DELAY_MS)]
+        playout_ms: u32,
+        /// MS-WFDPE latency mode to request from MS-MICE sinks: low | normal | high | off
+        #[arg(long, default_value = "low", value_parser = parse_sink_latency)]
+        sink_latency: SinkLatencyMode,
+    },
+    /// Switch audio routing live mid-cast (tv | local | virtual)
+    Audio {
+        #[arg(value_enum)]
+        mode: AudioArg,
+    },
+    /// Adjust video bitrate live mid-cast (kbps)
+    Bitrate { kbps: u32 },
+    /// Inject an immediate hardware IDR keyframe
+    Idr,
+    /// Chromecast-style presentation launcher (Google Slides, YouTube, Figma, Web URL -> Virtual TV Monitor!)
+    Present {
+        /// Google Slides, YouTube, or web URL to present fullscreen on the TV
+        url: String,
+        /// Also open Speaker Notes / Editor on your laptop monitor (Google Slides)
+        #[arg(long, default_value_t = true)]
+        notes: bool,
+    },
+    /// Freeze the current frame on the TV ("Hold Slide") while you freely edit on your laptop
+    Freeze {
+        #[arg(value_enum)]
+        state: ToggleArg,
+    },
+    /// Blank the TV screen ("Privacy Curtain") without disconnecting
+    Blank {
+        #[arg(value_enum)]
+        state: ToggleArg,
+    },
+    /// Show live cast status and pipeline latency telemetry
+    Status {
+        /// Continuously refresh every second
+        #[arg(short, long)]
+        watch: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the active cast cleanly (restores audio & removes virtual monitor)
+    Stop,
+    /// Run the built-in spec-compliant Miracast Sink simulator (for testing on localhost/LAN)
+    Sink {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+        #[arg(long, default_value_t = 7250)]
+        mice_port: u16,
+        #[arg(long, default_value_t = 19000)]
+        rtp_port: u16,
+        /// Optional path to dump received MPEG-TS stream
+        #[arg(long)]
+        dump_ts: Option<PathBuf>,
+    },
+    /// Run the full autonomous latency, throughput, PSNR/SSIM & M13 IDR benchmark suite
+    Bench {
+        #[arg(short, long, default_value_t = 5)]
+        duration: u64,
+        /// Print machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let client = DaemonClient::new(cli.socket);
+
+    match cli.command {
+        Commands::Diag => {
+            let d = collect_diagnostics().await;
+            println!("=== corpeti-cast System Diagnostics ===");
+            println!("OS:                     {}", d.os_pretty);
+            println!("Session / Desktop:      {} / {}", d.session_type, d.desktop_env);
+            println!("In-process GStreamer:   {}", yes_no(d.libgstreamer_loaded));
+            println!("Preferred Encoder:      {}", d.preferred_encoder);
+            println!("Zero-Copy DMA-BUF GPU:  {}", yes_no(d.zero_copy_dmabuf_supported));
+            println!("Available Encoders:     {}", d.gpu_encoders_available.join(", "));
+            println!("Mutter Virtual Monitor: {}", yes_no(d.mutter_screencast_available));
+            println!("Mutter DisplayConfig:   {}", yes_no(d.mutter_display_config_available));
+            println!("XDG Portal Fallback:    {}", yes_no(d.xdg_portal_available));
+            println!("PipeWire Audio Router:  {}", yes_no(d.pipewire_available));
+            println!(
+                "Wi-Fi Direct P2P (NM):  {} ({})",
+                yes_no(d.nm_wifi_p2p_available),
+                d.wifi_p2p_interface.as_deref().unwrap_or("none")
+            );
+        }
+        Commands::Monitors => {
+            let mons = DisplayManager::list_monitors().await?;
+            println!("{:<12} {:<16} {:<16} {:<12} {:<8} {}", "CONNECTOR", "PRODUCT", "MODE", "POSITION", "SCALE", "FLAGS");
+            for m in mons {
+                let mut flags = Vec::new();
+                if m.is_primary {
+                    flags.push("PRIMARY");
+                }
+                if m.is_virtual {
+                    flags.push("VIRTUAL");
+                }
+                println!(
+                    "{:<12} {:<16} {}x{}@{:.0}Hz  {:>4},{:<6} {:.2}x    {}",
+                    m.connector,
+                    m.product,
+                    m.width,
+                    m.height,
+                    m.refresh_hz,
+                    m.x,
+                    m.y,
+                    m.scale,
+                    flags.join(",")
+                );
+            }
+        }
+        Commands::Scan { duration, json } => {
+            if !json {
+                println!("Scanning for Miracast displays (Wi-Fi Direct P2P + LAN MS-MICE) for {}s...", duration);
+            }
+            let devices = match client.request(&DaemonRequest::StartScan { duration_secs: duration }).await {
+                Ok(DaemonResponse::Devices { devices }) => devices,
+                _ => {
+                    let eng = CastEngine::new();
+                    eng.scan_devices(duration).await?
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string(&devices)?);
+            } else if devices.is_empty() {
+                println!("No Miracast displays found. Tip: make sure Screen Mirroring / Miracast is enabled on your TV, or test locally with `corpeti-cast sink`.");
+            } else {
+                println!("{:<28} {:<24} {:<20} {:<18} {}", "ID", "NAME", "PROTOCOL", "ADDR", "SIGNAL");
+                for dev in devices {
+                    let addr = dev
+                        .ip
+                        .map(|ip| format!("{}:{}", ip, dev.port))
+                        .or(dev.mac_address)
+                        .unwrap_or_else(|| "-".into());
+                    let sig = dev
+                        .signal_strength
+                        .map(|s| format!("{}%", s))
+                        .unwrap_or_else(|| "LAN".into());
+                    println!("{:<28} {:<24} {:<20} {:<18} {}", dev.id, dev.name, dev.protocol, addr, sig);
+                }
+            }
+        }
+        Commands::Cast {
+            target,
+            mode,
+            position,
+            width,
+            height,
+            fps,
+            scale,
+            connector,
+            audio,
+            audio_codec,
+            video_codec,
+            preset,
+            bitrate,
+            no_abr,
+            pin,
+            synthetic,
+            standalone,
+            playout_ms,
+            sink_latency,
+        } => {
+            let preset_val = match preset {
+                PresetArg::UltraLowLatency => QualityPreset::UltraLowLatency,
+                PresetArg::CrispText => QualityPreset::CrispDesktopText,
+                PresetArg::Pro1440p60 => QualityPreset::Pro1440p60,
+                PresetArg::Compat720p60 => QualityPreset::Compat720p60,
+            };
+            let mut video = VideoEncodeConfig::from_preset(preset_val);
+            video.codec = match video_codec {
+                VideoCodecArg::H264 => VideoCodec::H264,
+                VideoCodecArg::Hevc => VideoCodec::Hevc,
+            };
+            video.width = width;
+            video.height = height;
+            video.fps = fps;
+            if let Some(b) = bitrate {
+                video.bitrate_kbps = b;
+                video.cpb_size_kbits = (b / 12).clamp(600, 1200);
+            }
+            if no_abr {
+                video.adaptive_bitrate = false;
+            }
+
+            let display_mode = match mode {
+                ModeArg::Extend => DisplayMode::Extend {
+                    position: match position {
+                        PositionArg::Right => MonitorPosition::Right,
+                        PositionArg::Left => MonitorPosition::Left,
+                        PositionArg::Above => MonitorPosition::Above,
+                        PositionArg::Below => MonitorPosition::Below,
+                    },
+                    width,
+                    height,
+                    refresh_hz: fps,
+                    scale,
+                },
+                ModeArg::Mirror => DisplayMode::Mirror { connector },
+                ModeArg::Window => DisplayMode::PresentWindow,
+            };
+
+            let config = CastSessionConfig {
+                display_mode,
+                audio_mode: to_audio_mode(audio),
+                audio_codec: match audio_codec {
+                    AudioCodecArg::Lpcm => AudioCodec::Lpcm48k,
+                    AudioCodecArg::Aac => AudioCodec::AacLc48k,
+                },
+                video,
+                prefer_5ghz_p2p: true,
+                wps_pin: pin,
+                synthetic_source: synthetic,
+                playout_delay_ms: playout_ms,
+                sink_latency_mode: sink_latency,
+            };
+
+            let device = resolve_target(&target, &client).await?;
+            println!("Connecting to {} ({}) ...", device.name, device.protocol);
+
+            if !standalone {
+                if let Ok(resp) = client
+                    .request(&DaemonRequest::Connect {
+                        device: device.clone(),
+                        config: config.clone(),
+                    })
+                    .await
+                {
+                    println!("Daemon response: {:?}", resp);
+                    return Ok(());
+                }
+                println!("Daemon not running -> running cast directly in foreground (Ctrl+C to stop)...");
+            }
+
+            let engine = CastEngine::new();
+            engine.start_cast(device, config).await?;
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::pin!(ctrl_c);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = &mut ctrl_c => {
+                        println!("\nStopping cast cleanly...");
+                        engine.stop_cast().await;
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        let st = engine.state.read().clone();
+                        let tel = engine.latest_telemetry.read().clone();
+                        match st {
+                            SessionState::Streaming { negotiated_resolution, negotiated_audio, .. } => {
+                                if let Some(t) = tel {
+                                    println!(
+                                        "[LIVE] {} | {} | [{}] out {:.1} / fresh {:.1} fps (rep {} drop {}) | {:.1} Mbps | gap_max {:.1}ms q_age {:.2}ms enc {:.2}ms pace {:.2}ms | IDRs: {} M13: {}",
+                                        negotiated_resolution,
+                                        negotiated_audio,
+                                        t.memory_path,
+                                        t.video_fps,
+                                        t.fresh_fps,
+                                        t.repeat_frames_encoded,
+                                        t.video_frames_dropped,
+                                        t.video_bitrate_kbps / 1000.0,
+                                        t.max_frame_gap_ms,
+                                        t.queue_age_us as f64 / 1000.0,
+                                        t.encode_latency_us as f64 / 1000.0,
+                                        t.pace_latency_us as f64 / 1000.0,
+                                        t.idr_frames_sent,
+                                        t.m13_idr_requests
+                                    );
+                                }
+                            }
+                            SessionState::Error { message } => {
+                                eprintln!("Cast error: {}", message);
+                                break;
+                            }
+                            SessionState::Idle => break,
+                            other => println!("[STATE] {:?}", other),
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Audio { mode } => {
+            let resp = client
+                .request(&DaemonRequest::SetAudioMode {
+                    mode: to_audio_mode(mode),
+                })
+                .await?;
+            println!("{:?}", resp);
+        }
+        Commands::Bitrate { kbps } => {
+            let resp = client
+                .request(&DaemonRequest::SetBitrate { bitrate_kbps: kbps })
+                .await?;
+            println!("{:?}", resp);
+        }
+        Commands::Idr => {
+            let resp = client.request(&DaemonRequest::ForceIdr).await?;
+            println!("{:?}", resp);
+        }
+        Commands::Present { url, notes } => {
+            match client
+                .request(&DaemonRequest::PresentUrl {
+                    url: url.clone(),
+                    open_speaker_notes: notes,
+                })
+                .await
+            {
+                Ok(resp) => println!("{:?}", resp),
+                Err(_) => {
+                    let mons = DisplayManager::list_monitors().await.unwrap_or_default();
+                    let plan = launch_presentation_on_tv(&url, &mons, notes)?;
+                    println!("Launched {} on TV: {}", plan.kind_label, plan.tv_url);
+                    if let Some(n) = plan.laptop_notes_url {
+                        println!("Opened Presenter Notes on laptop: {}", n);
+                    }
+                }
+            }
+        }
+        Commands::Freeze { state } => {
+            let enabled = matches!(state, ToggleArg::On);
+            let resp = client
+                .request(&DaemonRequest::SetFreezeFrame { enabled })
+                .await?;
+            println!("{:?}", resp);
+        }
+        Commands::Blank { state } => {
+            let enabled = matches!(state, ToggleArg::On);
+            let resp = client
+                .request(&DaemonRequest::SetBlankScreen { enabled })
+                .await?;
+            println!("{:?}", resp);
+        }
+        Commands::Status { watch, json } => loop {
+            let resp = client.request(&DaemonRequest::GetStatus).await?;
+            if json {
+                println!("{}", serde_json::to_string(&resp)?);
+                break;
+            }
+            if let DaemonResponse::Status {
+                state,
+                telemetry,
+                ..
+            } = resp
+            {
+                println!("State: {:?}", state);
+                if let Some(t) = telemetry {
+                    println!(
+                        "  FPS: {:.1} (fresh={:.1}, repeats={}, drops={}, idr_rec={}) | Memory: {} | Bitrate: {:.1} Mbps (target {} kbps) | Audio: {:.0} kbps",
+                        t.video_fps,
+                        t.fresh_fps,
+                        t.repeat_frames_encoded,
+                        t.video_frames_dropped,
+                        t.idr_recoveries,
+                        t.memory_path,
+                        t.video_bitrate_kbps / 1000.0,
+                        t.target_bitrate_kbps,
+                        t.audio_bitrate_kbps
+                    );
+                    println!(
+                        "  Latency: {:.2} ms (encode={:.2}ms, q_age={:.2}ms, mux={:.2}ms, pace={:.2}ms, max_gap={:.1}ms) | M13 IDRs: {} | EAGAIN: {}",
+                        t.estimated_pipeline_latency_ms,
+                        t.encode_latency_us as f64 / 1000.0,
+                        t.queue_age_us as f64 / 1000.0,
+                        t.mux_latency_us as f64 / 1000.0,
+                        t.pace_latency_us as f64 / 1000.0,
+                        t.max_frame_gap_ms,
+                        t.m13_idr_requests,
+                        t.socket_eagain_events
+                    );
+                }
+            }
+            if !watch {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        },
+        Commands::Stop => {
+            let resp = client.request(&DaemonRequest::Disconnect).await?;
+            println!("{:?}", resp);
+        }
+        Commands::Sink {
+            bind,
+            mice_port,
+            rtp_port,
+            dump_ts,
+        } => {
+            let stop = Arc::new(AtomicBool::new(false));
+            let s2 = stop.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                s2.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            println!(
+                "Starting Miracast Sink Simulator on {}:{} (MICE) / UDP {} (RTP). Connect with: corpeti-cast cast {}:{} --standalone",
+                bind, mice_port, rtp_port, bind, mice_port
+            );
+            let stats = run_sink_simulator(
+                MiracastSinkConfig {
+                    bind_ip: bind,
+                    mice_port,
+                    rtp_port,
+                    dump_ts_path: dump_ts,
+                    max_duration: None,
+                    trigger_m13_after: None,
+                },
+                stop,
+                None,
+            )
+            .await?;
+            println!("=== Sink Session Summary ===\n{}", serde_json::to_string_pretty(&stats)?);
+        }
+        Commands::Bench { duration, json } => {
+            let report = run_full_benchmark_suite(duration).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("\n╔══════════════════════════════════════════════════════════════════╗");
+                println!("║           corpeti-cast End-to-End Benchmark Report               ║");
+                println!("╚══════════════════════════════════════════════════════════════════╝");
+                println!("Primary Encoder:     {}", report.primary_encoder_bench.encoder_name);
+                println!(
+                    "  Max 1080p Speed:   {:.1} fps (avg {:.2} ms/frame, p95 {:.2} ms)",
+                    report.primary_encoder_bench.max_throughput_fps,
+                    report.primary_encoder_bench.avg_encode_ms,
+                    report.primary_encoder_bench.p95_encode_ms
+                );
+                println!("  Rust WFD Mux Avg:  {:.1} µs/frame", report.primary_encoder_bench.avg_mux_us);
+                if let Some(base) = &report.openh264_baseline_bench {
+                    println!(
+                        "OpenH264 Baseline:   {:.1} fps (avg {:.2} ms/frame) -> {:.1}x FASTER with corpeti-cast!",
+                        base.max_throughput_fps,
+                        base.avg_encode_ms,
+                        report.speedup_vs_openh264.unwrap_or(1.0)
+                    );
+                }
+                let s = &report.end_to_end_sink_stats;
+                println!("\nLive 1080p60 Miracast Source -> Sink (MS-MICE + RTSP M1–M16 + RTP/UDP):");
+                println!(
+                    "  Sustained Video:   {:.1} fps ({} frames, {} IDRs) @ {:.2} Mbps",
+                    s.measured_video_fps, s.video_frames_received, s.idr_frames_received, s.measured_bitrate_mbps
+                );
+                println!(
+                    "  WFD Audio (0ms):   {} LPCM 48kHz packets | A/V sync delta: {:.2} ms",
+                    s.audio_lpcm_packets,
+                    s.av_sync_delta_ms.unwrap_or(0.0)
+                );
+                println!(
+                    "  Transport Health:  RTP lost={} | TS sync err={} | TS CC err={}",
+                    s.rtp_packets_lost, s.ts_sync_errors, s.ts_cc_errors
+                );
+                println!(
+                    "  Pipeline Latency:  est {:.2} ms (mux p50={}µs p99={}µs | pace p50={}µs p99={}µs)",
+                    report.estimated_glass_pipeline_ms,
+                    report.mux_p50_us,
+                    report.mux_p99_us,
+                    report.pace_p50_us,
+                    report.pace_p99_us
+                );
+                println!(
+                    "  M13 IDR Recovery:  {:.2} ms (Sink M13 -> Hardware IDR received at Sink!)",
+                    s.m13_idr_recovery_ms.unwrap_or(-1.0)
+                );
+                println!(
+                    "  H.264 TV Compat:   AUD={} | SPS+PPS on IDR={} | Profile={} L{:.1} | ref_frames={}",
+                    yes_no(s.all_frames_have_aud),
+                    yes_no(s.all_idrs_have_sps_pps),
+                    s.sps_profile_idc.unwrap_or(0),
+                    s.sps_level_idc.unwrap_or(0) as f64 / 10.0,
+                    s.sps_max_ref_frames.unwrap_or(0)
+                );
+                println!(
+                    "  Visual Quality:    PSNR={:.2} dB | SSIM={:.4} | ffprobe MPEG-TS={}",
+                    report.visual_quality.psnr_avg_db.unwrap_or(0.0),
+                    report.visual_quality.ssim_all.unwrap_or(0.0),
+                    yes_no(report.visual_quality.ffprobe_valid_mpegts)
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn to_audio_mode(a: AudioArg) -> AudioRoutingMode {
+    match a {
+        AudioArg::Tv => AudioRoutingMode::RouteToTv,
+        AudioArg::Local => AudioRoutingMode::KeepLocal,
+        AudioArg::Virtual => AudioRoutingMode::AppOnlyVirtualSink,
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "YES" } else { "NO" }
+}
+
+async fn resolve_target(target: &str, client: &DaemonClient) -> Result<CastDevice> {
+    // Direct IP or IP:port?
+    if let Ok(sock) = target.parse::<std::net::SocketAddr>() {
+        return Ok(CastDevice::direct_ip(format!("TV ({})", sock), sock.ip(), sock.port()));
+    }
+    if let Ok(ip) = target.parse::<IpAddr>() {
+        return Ok(CastDevice::direct_ip(format!("TV ({})", ip), ip, 7250));
+    }
+    if target.eq_ignore_ascii_case("localhost") {
+        return Ok(CastDevice::direct_ip(
+            "Local Miracast Sink",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            7250,
+        ));
+    }
+
+    // Look up in daemon's cached devices or run quick scan
+    let devices = match client.request(&DaemonRequest::ListDevices).await {
+        Ok(DaemonResponse::Devices { devices }) if !devices.is_empty() => devices,
+        _ => {
+            let eng = CastEngine::new();
+            eng.scan_devices(4).await.context("scan for target device")?
+        }
+    };
+
+    let t_low = target.to_ascii_lowercase();
+    devices
+        .into_iter()
+        .find(|d| d.id.to_ascii_lowercase() == t_low || d.name.to_ascii_lowercase().contains(&t_low))
+        .ok_or_else(|| anyhow!("Could not find Miracast display matching '{}'. Run `corpeti-cast scan` first.", target))
+}
+
+fn parse_sink_latency(s: &str) -> std::result::Result<SinkLatencyMode, String> {
+    SinkLatencyMode::parse(s).ok_or_else(|| format!("expected low, normal, high or off; got '{s}'"))
+}

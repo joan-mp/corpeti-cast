@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.log
+*.h264
+*.ts
+*.mp4
+.DS_Store

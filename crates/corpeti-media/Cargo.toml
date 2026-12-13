@@ -1,0 +1,21 @@
+[package]
+name = "corpeti-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+corpeti-core = { path = "../corpeti-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+libloading.workspace = true
+zbus.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+libc.workspace = true
+rand.workspace = true
+futures-lite = "2.7"

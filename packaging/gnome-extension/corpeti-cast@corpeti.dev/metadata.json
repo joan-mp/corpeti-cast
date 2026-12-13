@@ -1,0 +1,8 @@
+{
+  "uuid": "corpeti-cast@corpeti.dev",
+  "name": "Corpeti Cast Quick Settings",
+  "description": "Native GNOME Quick Settings Screen Cast menu (Apple AirPlay style) powered by corpeti-castd.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51", "52"],
+  "version": 2,
+  "url": "https://github.com/corpeti/corpeti-cast"
+}

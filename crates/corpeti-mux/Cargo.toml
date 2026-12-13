@@ -1,0 +1,17 @@
+[package]
+name = "corpeti-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+corpeti-core = { path = "../corpeti-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+socket2.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+rand.workspace = true
+libc.workspace = true

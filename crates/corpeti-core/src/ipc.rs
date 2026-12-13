@@ -1,0 +1,106 @@
+use crate::{AudioRoutingMode, CastDevice, CastSessionConfig, DisplayMode, SessionState, TelemetrySnapshot};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Returns the default Unix domain socket path for `corpeti-castd`.
+pub fn default_ipc_socket_path() -> PathBuf {
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime_dir).join("corpeti-castd.sock")
+    } else {
+        PathBuf::from("/tmp/corpeti-castd.sock")
+    }
+}
+
+/// Request sent from CLI / GUI to `corpeti-castd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DaemonRequest {
+    Ping,
+    ListDevices,
+    StartScan { duration_secs: u64 },
+    Connect {
+        device: CastDevice,
+        config: CastSessionConfig,
+    },
+    Disconnect,
+    GetStatus,
+    SetAudioMode { mode: AudioRoutingMode },
+    SetDisplayMode { mode: DisplayMode },
+    SetBitrate { bitrate_kbps: u32 },
+    ForceIdr,
+    /// Chromecast-style presentation launcher: opens a Google Slides / YouTube / web URL
+    /// fullscreen onto the active virtual TV monitor (+ optional Speaker Notes on laptop!).
+    PresentUrl {
+        url: String,
+        open_speaker_notes: bool,
+    },
+    /// Privacy curtain: immediately blanks TV screen without disconnecting.
+    SetBlankScreen { enabled: bool },
+    /// Hold slide: freezes the current TV image while you freely work/edit on your laptop.
+    SetFreezeFrame { enabled: bool },
+    ListMonitors,
+    Diagnostics,
+}
+
+/// Physical or virtual monitor info returned by `ListMonitors`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub connector: String,
+    pub vendor: String,
+    pub product: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: f64,
+    pub x: i32,
+    pub y: i32,
+    pub scale: f64,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+/// Hardware / environment capability report.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SystemDiagnostics {
+    pub os_pretty: String,
+    pub session_type: String,
+    pub desktop_env: String,
+    pub gpu_encoders_available: Vec<String>,
+    pub preferred_encoder: String,
+    pub zero_copy_dmabuf_supported: bool,
+    pub mutter_screencast_available: bool,
+    pub mutter_display_config_available: bool,
+    pub xdg_portal_available: bool,
+    pub pipewire_available: bool,
+    pub nm_wifi_p2p_available: bool,
+    pub wifi_p2p_interface: Option<String>,
+    pub libgstreamer_loaded: bool,
+}
+
+/// Response returned by `corpeti-castd`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DaemonResponse {
+    Ok {
+        message: String,
+    },
+    Pong {
+        version: String,
+    },
+    Devices {
+        devices: Vec<CastDevice>,
+    },
+    Status {
+        state: SessionState,
+        config: Option<CastSessionConfig>,
+        telemetry: Option<TelemetrySnapshot>,
+    },
+    Monitors {
+        monitors: Vec<MonitorInfo>,
+    },
+    Diagnostics {
+        diag: SystemDiagnostics,
+    },
+    Error {
+        message: String,
+    },
+}

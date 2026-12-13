@@ -1,0 +1,14 @@
+[Unit]
+Description=Corpeti Cast — Ultra-Low-Latency Universal Miracast Daemon
+After=graphical-session.target pipewire.service NetworkManager.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/corpeti-castd
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target
