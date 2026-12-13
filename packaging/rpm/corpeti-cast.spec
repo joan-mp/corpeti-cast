@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -66,6 +66,12 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Sun Dec 13 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.1.1-1
+- Fix Keep Aspect Ratio pillarboxing with pixel-aspect-ratio=1/1 and pure-black GPU borders
+- Add Latency Mode preset (Ultra-Low 20ms / Balanced 40ms / Smooth 80ms) in Advanced Settings
+- Transparent background app logo and automatic stale icon cache cleanup in installers
+- Restore zero-copy DMA-BUF for single-window mode on fractional HiDPI scaling
+
 * Sun Dec 13 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.1.0-1
 - Initial public release with zero-copy VA-API 1080p60, live Extend/Mirror/Window
   switching, native GTK4/libadwaita GUI, GNOME Quick Settings tile, and native
