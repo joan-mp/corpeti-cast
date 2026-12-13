@@ -128,7 +128,7 @@ impl AudioRouterHandle {
                     );
                     module_id = Some(mod_id);
                     if initial_mode == AudioRoutingMode::RouteToTv {
-                        let _ = set_default_sink_and_move_streams(&sink_id);
+                        let _ = set_default_sink(&sink_id);
                     }
                 }
                 Err(e) => {
@@ -260,12 +260,12 @@ impl AudioRouterHandle {
         }
         match mode {
             AudioRoutingMode::RouteToTv => {
-                set_default_sink_and_move_streams(&self.sink_name)?;
+                set_default_sink(&self.sink_name)?;
                 info!("Switched live audio routing -> TV ({})", self.sink_name);
             }
             AudioRoutingMode::KeepLocal | AudioRoutingMode::AppOnlyVirtualSink => {
                 if let Some(prev) = &self.previous_default_sink {
-                    let _ = set_default_sink_and_move_streams(prev);
+                    let _ = set_default_sink(prev);
                     info!("Restored system default audio sink -> {} (mode={})", prev, mode);
                 }
             }
@@ -289,7 +289,7 @@ impl AudioRouterHandle {
                     .ok()
                     .map(|s| s.trim().to_string());
                 if current_default.as_deref() == Some(self.sink_name.as_str()) {
-                    let _ = set_default_sink_and_move_streams(&prev);
+                    let _ = set_default_sink(&prev);
                     info!("Restored previous default audio sink '{}'", prev);
                 } else {
                     info!(
@@ -316,6 +316,16 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
     let src = if synthetic {
         "audiotestsrc is-live=true wave=sine freq=440 volume=0.25 ! audio/x-raw,format=S16LE,rate=48000,channels=2"
             .to_string()
+    } else if gst.has_element("pipewiresrc") {
+        // Native PipeWire capture pinned strictly to the virtual TV sink monitor.
+        // `node.dont-move=true`, `node.dont-reconnect=true`, and `node.dont-fallback=true`
+        // prevent WirePlumber from re-linking this stream to the laptop speakers' monitor
+        // when the user switches output devices in the system volume picker!
+        format!(
+            "pipewiresrc target-object={sink_name} client-name=corpeti-cast-audio do-timestamp=true \
+             stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,node.dont-move=true,node.dont-fallback=true,node.latency=(string)240/48000,media.role=Screen\" \
+             ! audio/x-raw,format=S16LE,rate=48000,channels=2"
+        )
     } else {
         format!(
             "pulsesrc device={sink_name}.monitor buffer-time=6000 latency-time=3000 ! audio/x-raw,format=S16LE,rate=48000,channels=2"
@@ -353,14 +363,10 @@ fn run_pactl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn set_default_sink_and_move_streams(target_sink: &str) -> Result<()> {
+fn set_default_sink(target_sink: &str) -> Result<()> {
+    // Only change the default sink (do NOT call `move-sink-input`, which pins individual
+    // apps to the virtual sink in WirePlumber and prevents them from following when the
+    // user later switches back to laptop speakers in the system volume picker).
     run_pactl(&["set-default-sink", target_sink])?;
-    if let Ok(list) = run_pactl(&["list", "short", "sink-inputs"]) {
-        for line in list.lines() {
-            if let Some(input_id) = line.split_whitespace().next() {
-                let _ = run_pactl(&["move-sink-input", input_id, target_sink]);
-            }
-        }
-    }
     Ok(())
 }
