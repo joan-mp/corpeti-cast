@@ -27,10 +27,13 @@ pub const DSCP_AF41_WMM_VIDEO: u32 = 0x88;
 /// Tuning knobs for the RTP/UDP smooth packet pacer.
 #[derive(Debug, Clone, Copy)]
 pub struct PacerConfig {
-    /// Spread I-frame packets over at most this many microseconds (e.g. 3500 µs).
+    /// Spread I-frame packets over at most this many microseconds (e.g. 3500 µs on Linux, 14000 µs on Android).
     pub iframe_pacing_us: u64,
-    /// Spread P-frame packets over at most this many microseconds (e.g. 800 µs).
+    /// Spread P-frame packets over at most this many microseconds (e.g. 800 µs on Linux, 6000 µs on Android).
     pub pframe_pacing_us: u64,
+    /// Target peak burst rate in Mbps (bytes/µs = mbps/8). Defaults to 120 Mbps for desktop NICs;
+    /// mobile Wi-Fi uses ~35–45 Mbps to avoid overflowing phone/router TX queues on large IDRs.
+    pub max_burst_mbps: u32,
     /// Enable DSCP AF41 / WMM Video QoS marking.
     pub enable_qos_dscp: bool,
     /// Socket send buffer size in bytes.
@@ -42,6 +45,7 @@ impl Default for PacerConfig {
         Self {
             iframe_pacing_us: 3_500,
             pframe_pacing_us: 800,
+            max_burst_mbps: 120,
             enable_qos_dscp: true,
             sndbuf_bytes: 4 * 1024 * 1024,
         }
@@ -238,19 +242,17 @@ impl RtpPacerSender {
         let chunk_bytes = MAX_TS_PER_RTP * TS_PACKET_SIZE;
         let num_pkts = ts_bytes.len().div_ceil(chunk_bytes);
 
-        // Size-aware ultra-low-latency pacing budget: target ~120 Mbps max burst rate (~15 bytes/us),
-        // keeping P-frames <= 0.4 ms and I-frames <= 2.0 ms so glass-to-glass latency stays minimal!
-        let size_budget_us = (ts_bytes.len() as u64) / 15;
+        // Size-aware pacing budget: spread large frames according to `max_burst_mbps`
+        // (120 Mbps desktop default -> ~0.4–2 ms; 35 Mbps mobile -> up to 14 ms for 150 KB IDRs)
+        // so phone Wi-Fi TX queues and TV UDP receive buffers never drop packets on IDR spikes.
+        let bytes_per_us = ((self.config.max_burst_mbps.max(8) as u64) / 8).max(1);
+        let size_budget_us = (ts_bytes.len() as u64) / bytes_per_us;
         let pacing_window_us = if num_pkts <= 2 {
             0
         } else if is_idr {
-            size_budget_us
-                .max(self.config.iframe_pacing_us.min(1_000))
-                .min(2_000)
+            size_budget_us.min(self.config.iframe_pacing_us.max(2_000))
         } else {
-            size_budget_us
-                .max(self.config.pframe_pacing_us.min(200))
-                .min(400)
+            size_budget_us.min(self.config.pframe_pacing_us.max(400))
         };
 
         let start = Instant::now();
@@ -262,8 +264,8 @@ impl RtpPacerSender {
 
         for (idx, chunk) in ts_bytes.chunks(chunk_bytes).enumerate() {
             if interval_ns > 0 && idx > 0 {
-                // Allow pending audio packets to interleave before waiting for next video slice
-                if idx % 4 == 0 {
+                // Allow pending audio packets to interleave frequently during large video frames
+                if idx % 2 == 0 {
                     interleave(self)?;
                 }
                 let target = start + Duration::from_nanos(interval_ns * idx as u64);
@@ -427,6 +429,7 @@ mod tests {
             PacerConfig {
                 iframe_pacing_us: 1_000,
                 pframe_pacing_us: 200,
+                max_burst_mbps: 120,
                 enable_qos_dscp: true,
                 sndbuf_bytes: 1024 * 1024,
             },
@@ -472,6 +475,7 @@ mod tests {
             PacerConfig {
                 iframe_pacing_us: 3_500,
                 pframe_pacing_us: 800,
+                max_burst_mbps: 120,
                 enable_qos_dscp: false,
                 sndbuf_bytes: 1024 * 1024,
             },
@@ -502,7 +506,7 @@ mod tests {
         let packet_count = ts.len().div_ceil(MAX_TS_PER_RTP * TS_PACKET_SIZE) + 1;
         for i in 0..packet_count {
             let (header, bytes) = rx.recv_packet().unwrap().expect("missing packet");
-            if i == 4 {
+            if i == 2 {
                 assert_eq!(bytes, &audio);
                 assert!(header.timestamp < start, "RTP clock should have wrapped");
             }

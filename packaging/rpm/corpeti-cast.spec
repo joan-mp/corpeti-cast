@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.1.1
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -66,6 +66,11 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Sun Dec 13 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.2.0-1
+- Fixed Linux PipeWire audio crackling (non-clock buffered capture + power-of-2 quantum)
+- Added experimental Android 10+ APK (`android/` + `corpeti-android-ffi`)
+- Completed WFD M5->M8 teardown handshake and matching MS-MICE source_id
+
 * Sun Dec 13 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.1.1-1
 - Fix Keep Aspect Ratio pillarboxing with pixel-aspect-ratio=1/1 and pure-black GPU borders
 - Add Latency Mode preset (Ultra-Low 20ms / Balanced 40ms / Smooth 80ms) in Advanced Settings

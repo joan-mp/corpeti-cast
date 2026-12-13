@@ -134,6 +134,13 @@ impl MiceFrame {
     }
 }
 
+/// Active MS-MICE TCP session keeping the original `source_id` so `STOP_PROJECTION`
+/// matches the session's `SOURCE_READY` per `[MS-MICE]` §2.2.3.2.
+pub struct MiceSession {
+    pub stream: TcpStream,
+    pub source_id: [u8; 16],
+}
+
 /// MS-MICE Source client: triggers a LAN Miracast receiver to connect back to our RTSP port.
 pub struct MiceClient;
 
@@ -142,7 +149,7 @@ impl MiceClient {
         sink_mice_addr: SocketAddr,
         friendly_name: &str,
         our_rtsp_port: u16,
-    ) -> Result<TcpStream> {
+    ) -> Result<MiceSession> {
         let mut stream = tokio::time::timeout(
             Duration::from_secs(5),
             TcpStream::connect(sink_mice_addr),
@@ -159,13 +166,14 @@ impl MiceClient {
             "Sent MS-MICE SOURCE_READY to {} (RTSP port {})",
             sink_mice_addr, our_rtsp_port
         );
-        Ok(stream)
+        Ok(MiceSession { stream, source_id })
     }
 
-    pub async fn send_stop(mut stream: TcpStream) {
-        let frame = MiceFrame::stop_projection([0u8; 16]);
-        let _ = stream.write_all(&frame.encode()).await;
-        let _ = stream.shutdown().await;
+    pub async fn send_stop(mut session: MiceSession) {
+        let frame = MiceFrame::stop_projection(session.source_id);
+        let _ = session.stream.write_all(&frame.encode()).await;
+        let _ = session.stream.flush().await;
+        let _ = session.stream.shutdown().await;
     }
 }
 

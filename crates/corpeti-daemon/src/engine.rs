@@ -492,6 +492,7 @@ async fn run_cast_session(
         PacerConfig {
             iframe_pacing_us: config.video.iframe_pacing_us,
             pframe_pacing_us: config.video.pframe_pacing_us,
+            max_burst_mbps: 120,
             enable_qos_dscp: config.video.enable_qos_dscp,
             sndbuf_bytes: 4 * 1024 * 1024,
         },

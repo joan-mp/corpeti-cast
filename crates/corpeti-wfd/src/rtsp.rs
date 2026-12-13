@@ -184,12 +184,18 @@ pub fn sink_supports_latency_management(m3_body: &str) -> bool {
 pub struct ActiveRtspSession {
     pub negotiated: NegotiatedSession,
     pub events_rx: mpsc::Receiver<RtspControlEvent>,
-    teardown_tx: mpsc::Sender<()>,
+    teardown_tx: mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl ActiveRtspSession {
+    /// Sends WFD M5 (`wfd_trigger_method: TEARDOWN`) and waits up to 1.5s for the TV's
+    /// M8 `TEARDOWN` + our `200 OK` reply so sinks (especially LG webOS) cleanly exit
+    /// Screen Share and immediately reopen MS-MICE port 7250 for reconnections.
     pub async fn request_teardown(&self) {
-        let _ = self.teardown_tx.send(()).await;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if self.teardown_tx.send(done_tx).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), done_rx).await;
+        }
     }
 }
 
@@ -488,7 +494,7 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
         };
 
         let (events_tx, events_rx) = mpsc::channel(32);
-        let (teardown_tx, mut teardown_rx) = mpsc::channel::<()>(4);
+        let (teardown_tx, mut teardown_rx) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(4);
 
         // Background RTSP control task (handles M16 keep-alives, M13 IDR requests, M8/M9/M10).
         tokio::spawn(async move {
@@ -498,12 +504,35 @@ wfd_client_rtp_ports: RTP/AVP/UDP;unicast {} 0 mode=play\r\n",
 
             loop {
                 tokio::select! {
-                    _ = teardown_rx.recv() => {
+                    Some(done_tx) = teardown_rx.recv() => {
                         let m5_td = format!(
                             "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: {}\r\nSession: {}\r\nContent-Type: text/parameters\r\nContent-Length: 30\r\n\r\nwfd_trigger_method: TEARDOWN\r\n",
                             cseq, session_id
                         );
                         let _ = write_rtsp(&mut writer, &m5_td).await;
+                        // Complete the WFD §6.1.12 M5 -> M8 handshake: wait briefly for Sink's
+                        // `200 OK` + `TEARDOWN` request and reply `200 OK` before closing TCP.
+                        let deadline = Instant::now() + Duration::from_millis(1200);
+                        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                            match tokio::time::timeout(rem, read_rtsp_message(&mut reader)).await {
+                                Ok(Ok(msg @ RtspMessage::Request { .. })) => {
+                                    if let RtspMessage::Request { ref method, .. } = msg {
+                                        if method == "TEARDOWN" {
+                                            let resp = format!(
+                                                "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {}\r\n\r\n",
+                                                msg.cseq(),
+                                                session_id
+                                            );
+                                            let _ = write_rtsp(&mut writer, &resp).await;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(Ok(RtspMessage::Response { .. })) => continue,
+                                _ => break,
+                            }
+                        }
+                        let _ = done_tx.send(());
                         break;
                     }
                     _ = keepalive_tick.tick() => {
