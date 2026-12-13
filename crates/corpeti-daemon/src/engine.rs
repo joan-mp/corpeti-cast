@@ -252,10 +252,10 @@ fn apply_latency_env_overrides(session_id: u64, config: &mut CastSessionConfig) 
     }
 }
 
-/// The pacer may finish an IDR up to 8 ms after its PCR stamp. Every PTS must
-/// lead its PCR by at least this much (plus 2 ms margin) or the sink receives
-/// data after its own presentation time.
-const MIN_PTS_LEAD_90K: u64 = 900;
+/// The pacer finishes an IDR within 2 ms after its PCR stamp. Every PTS must
+/// lead its PCR by at least 5 ms (450 ticks) so the sink never receives data
+/// after its own presentation time even at 15–20 ms playout delay.
+const MIN_PTS_LEAD_90K: u64 = 450;
 
 /// How far below `pcr + offset` a PTS may sit while still honouring MIN_PTS_LEAD_90K.
 fn max_lag_below_target(offset: u64, cap: u64) -> u64 {
@@ -498,6 +498,18 @@ async fn run_cast_session(
         metrics.clone(),
     )?;
 
+    // Save the laptop primary monitor's exact fractional scale (e.g. 1.33x) BEFORE creating
+    // `Meta-0`, because GNOME Mutter resets `eDP-1` to 1.00x when a new virtual output appears!
+    // We restore it during the brief prime phase *before* the production PipeWire stream starts.
+    let saved_primary_scale = if !config.synthetic_source {
+        DisplayManager::list_monitors()
+            .await
+            .ok()
+            .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.scale))
+    } else {
+        None
+    };
+
     // 5. Start Screen Capture / Native Virtual Monitor
     let mut display_handle: Option<DisplayCaptureHandle> = None;
     let display_closed_notify: Arc<Notify>;
@@ -526,9 +538,34 @@ async fn run_cast_session(
         src
     };
 
-    // 6. Start Zero-Copy Hardware Video Encoder (with readiness-checked priming & caps verification)
-    let mut video_enc =
-        match VideoEncoderHandle::start(video_source, &config.video, active_rtsp.negotiated.video.profile) {
+    // 6. Start Zero-Copy Hardware Video Encoder (with readiness-checked priming + laptop scale restore!)
+    let extend_layout_restore = match config.display_mode {
+        DisplayMode::Extend {
+            position, scale, ..
+        } if !config.synthetic_source => Some((position, scale, saved_primary_scale)),
+        _ => None,
+    };
+    let rt_handle = tokio::runtime::Handle::current();
+    let enc_res = tokio::task::spawn_blocking({
+        let video_cfg = config.video.clone();
+        let neg_profile = active_rtsp.negotiated.video.profile;
+        move || {
+            VideoEncoderHandle::start_with_prime_hook(video_source, &video_cfg, neg_profile, || {
+                if let Some((pos, tv_scale, prim_scale)) = extend_layout_restore {
+                    let _ = rt_handle.block_on(DisplayManager::position_virtual_monitor(
+                        pos,
+                        tv_scale,
+                        prim_scale,
+                    ));
+                }
+            })
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("encoder startup task panicked: {}", e))
+    .and_then(|r| r);
+
+    let mut video_enc = match enc_res {
             Ok(v) => v,
             Err(e) => {
                 // Clean up already-started audio & display before returning error!

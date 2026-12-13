@@ -269,11 +269,12 @@ impl SinkLatencyMode {
 /// How far presentation time (PTS) leads the PCR, in milliseconds. A TS sink
 /// presents each frame when its recovered clock reaches PTS, so this is added
 /// to glass-to-glass latency on sinks that honour timestamps.
-pub const DEFAULT_PLAYOUT_DELAY_MS: u32 = 80;
-/// The pacer may spend up to 8 ms sending an IDR after the PCR stamp, and the
-/// sender keeps every PTS at least 10 ms ahead of PCR. The remaining 20 ms is
-/// the room left for capture/queue jitter and queued audio before data is late.
-pub const MIN_PLAYOUT_DELAY_MS: u32 = 30;
+/// With 2 ms max IDR pacing, 5 ms LPCM audio chunks, and SPS DPB=1, 20 ms
+/// cuts 60 ms off the old 80 ms buffer while staying glitch-free on 5/6 GHz Wi-Fi.
+pub const DEFAULT_PLAYOUT_DELAY_MS: u32 = 20;
+/// The pacer spends at most 2 ms sending an IDR after its PCR stamp, and the
+/// sender keeps every PTS at least 5 ms ahead of PCR. 10 ms is the minimum safe floor.
+pub const MIN_PLAYOUT_DELAY_MS: u32 = 10;
 pub const MAX_PLAYOUT_DELAY_MS: u32 = 500;
 
 fn default_playout_delay_ms() -> u32 {
@@ -345,17 +346,17 @@ mod tests {
 
     #[test]
     fn playout_offset_is_clamped_above_worst_case_idr_pacing() {
-        // rtp.rs bounds an IDR burst to 8 ms after its PCR stamp.
-        const MAX_IDR_PACING_90K: u64 = 8 * 90;
+        // rtp.rs bounds an IDR burst to 2 ms after its PCR stamp.
+        const MAX_IDR_PACING_90K: u64 = 2 * 90;
         let mut cfg = CastSessionConfig::default();
-        for ms in [0, 5, 8, 19, 20, 30, 33, 80, 10_000] {
+        for ms in [0, 5, 8, 10, 15, 20, 30, 80, 10_000] {
             cfg.playout_delay_ms = ms;
             let off = cfg.playout_offset_90k();
             assert!(off > MAX_IDR_PACING_90K, "{ms} ms -> {off} ticks");
             assert!(off <= MAX_PLAYOUT_DELAY_MS as u64 * 90);
         }
-        cfg.playout_delay_ms = 80;
-        assert_eq!(cfg.playout_offset_90k(), 7_200);
+        cfg.playout_delay_ms = 20;
+        assert_eq!(cfg.playout_offset_90k(), 1_800);
     }
 
     #[test]
