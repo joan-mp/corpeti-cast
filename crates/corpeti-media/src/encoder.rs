@@ -237,7 +237,7 @@ impl VideoEncoderHandle {
 
                 if kind.supports_dmabuf() && !*is_window {
                     let src = pipewire_source(*node_id, *fd, *is_virtual, config, true);
-                    let dmabuf_desc = build_encoder_tail(&src, kind, config, h264_profile);
+                    let dmabuf_desc = build_encoder_tail(&src, kind, config, h264_profile, *is_virtual);
                     info!("Starting ZERO-COPY DMA-BUF video encoder [{}]: {}", kind.name(), dmabuf_desc);
                     match start_and_verify_pipewire_pipeline(gst, &dmabuf_desc, Duration::from_millis(2500)) {
                         Ok((pipe, venc, vsink, caps)) => {
@@ -771,13 +771,13 @@ fn build_pipeline_string(
     let h = cfg.height;
     let fps = cfg.fps.max(1);
 
-    let src_part = match source {
+    let (src_part, is_virtual) = match source {
         VideoSourceKind::PipeWire {
             node_id,
             fd,
             is_virtual,
             ..
-        } => pipewire_source(*node_id, *fd, *is_virtual, cfg, false),
+        } => (pipewire_source(*node_id, *fd, *is_virtual, cfg, false), *is_virtual),
         VideoSourceKind::SyntheticTestPattern {
             num_buffers,
             is_live,
@@ -791,13 +791,16 @@ fn build_pipeline_string(
             } else {
                 "format=I420,"
             };
-            format!(
-                "videotestsrc {live}{nb}pattern=ball ! video/x-raw,{fmt}width={w},height={h},framerate={fps}/1 ! queue max-size-buffers=1 max-size-time=0 max-size-bytes=0"
+            (
+                format!(
+                    "videotestsrc {live}{nb}pattern=ball ! video/x-raw,{fmt}width={w},height={h},framerate={fps}/1 ! queue max-size-buffers=1 max-size-time=0 max-size-bytes=0"
+                ),
+                true,
             )
         }
     };
 
-    build_encoder_tail(&src_part, kind, cfg, h264_profile)
+    build_encoder_tail(&src_part, kind, cfg, h264_profile, is_virtual)
 }
 
 fn build_encoder_tail(
@@ -805,6 +808,7 @@ fn build_encoder_tail(
     kind: EncoderKind,
     cfg: &VideoEncodeConfig,
     h264_profile: &str,
+    is_virtual: bool,
 ) -> String {
     let w = cfg.width;
     let h = cfg.height;
@@ -817,7 +821,26 @@ fn build_encoder_tail(
     } else {
         "false"
     };
-    let vpp_borders = format!(" add-borders={add_borders}");
+    let par_cap = if cfg.preserve_aspect_ratio {
+        ",pixel-aspect-ratio=1/1"
+    } else {
+        ""
+    };
+    // For VA-API scaling with black borders (Mirror & Window modes), `pixel-aspect-ratio=1/1`
+    // is required so `vapostproc` actually adds pillarbox/letterbox bars instead of negotiating
+    // a non-square PAR (e.g. 9/10) that TVs stretch back to 16:9. Furthermore, adding borders in
+    // GPU VAMemory BGRx before converting to NV12 guarantees true jet-black RGB(0,0,0) -> NV12
+    // (Y=16, U=128, V=128) borders instead of AMD VA-API's raw NV12 zero-fill green (0,73,0)!
+    let va_scale_stage = if cfg.preserve_aspect_ratio && !is_virtual {
+        format!(
+            "vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=BGRx,width={w},height={h},pixel-aspect-ratio=1/1 ! \
+             vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
+        )
+    } else {
+        format!(
+            "vapostproc add-borders=false ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h}"
+        )
+    };
 
     let enc_part = match kind {
         EncoderKind::VaApiModern => {
@@ -832,7 +855,7 @@ fn build_encoder_tail(
                 "cabac=true dct8x8=true"
             };
             format!(
-                "vapostproc{vpp_borders} ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
+                "{va_scale_stage} ! \
                  queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 ! \
                  vah264enc name=venc bitrate={kbps} cpb-size={cpb} rate-control=vbr target-percentage=75 b-frames=0 ref-frames=1 \
                  aud=true {dct_cabac} mbbrc=enabled key-int-max={gop} min-qp=14 max-qp=36 target-usage=7 cc-insert=false ! \
@@ -841,7 +864,7 @@ fn build_encoder_tail(
         }
         EncoderKind::VaApiHevc => {
             format!(
-                "vapostproc{vpp_borders} ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h} ! \
+                "{va_scale_stage} ! \
                  queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 ! \
                  vah265enc name=venc bitrate={kbps} cpb-size={cpb} rate-control=cbr b-frames=0 ref-frames=1 \
                  aud=true key-int-max={gop} target-usage=1 ! \
@@ -850,7 +873,7 @@ fn build_encoder_tail(
         }
         EncoderKind::Nvenc => {
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=NV12,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=NV12,width={w},height={h}{par_cap} ! \
                  nvh264enc name=venc bitrate={kbps} rc-mode=cbr zerolatency=true gop-size={gop} bframes=0 aud=true ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
@@ -869,7 +892,7 @@ fn build_encoder_tail(
         }
         EncoderKind::X264ZeroLatency => {
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h}{par_cap} ! \
                  x264enc name=venc tune=zerolatency speed-preset=ultrafast sliced-threads=true \
                  bitrate={kbps} vbv-buf-capacity=100 bframes=0 ref=1 aud=true key-int-max={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
@@ -878,7 +901,7 @@ fn build_encoder_tail(
         EncoderKind::OpenH264 => {
             let bps = kbps.saturating_mul(1000);
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h}{par_cap} ! \
                  openh264enc name=venc bitrate={bps} complexity=low rate-control=bitrate gop-size={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
