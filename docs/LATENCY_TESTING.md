@@ -1,0 +1,56 @@
+# Latency testing on a real TV
+
+The laptop side of a cast is measured on every one-second log line:
+
+```
+journalctl --user -u corpeti-castd -f | grep -o 'fps=[0-9.]*\|cap->send=[^ ]*'
+```
+
+`cap->send=avg/max` runs from the moment PipeWire hands over a captured frame to
+the moment its last RTP packet is sent (scale, encode, mux, pacing). On a Radeon
+880M it is about 9–10 ms in Extend and 12 ms in Mirror (two GPU scaling passes
+from the 2560×1600 panel). Everything else in a glass-to-glass number is
+Wi-Fi and the TV: its network buffer, the PTS lead below, decoding and picture
+processing.
+
+## What changed on `perf/latency-60ms`
+
+| Change | Saves | Default |
+|---|---|---|
+| Video PES packets carry their real length, so a demuxer (GStreamer `tsdemux`, which webOS builds on) hands each frame to the decoder when its last packet arrives instead of when the next frame starts | one frame interval: 16.7 ms at 60 fps, more on an idle desktop | on (`CORPETI_PES_UNBOUNDED=1` reverts) |
+| Frames are rate-limited on arrival instead of by `videorate`, which held each frame until the next one arrived | ~6 ms Mirror, up to 17 ms Extend | on (`CORPETI_VIDEORATE=1` reverts) |
+| The PTS mapper no longer lets a slow anchor frame (e.g. the first IDR) keep every later frame up to 20 ms ahead of the configured lead | 0–20 ms, varies per session | on |
+
+## A/B experiments (one variable at a time)
+
+Set a variable, restart the daemon (not casting), cast, measure, then unset it:
+
+```bash
+systemctl --user set-environment VAR=value
+systemctl --user restart corpeti-castd
+# ...cast and measure...
+systemctl --user unset-environment VAR
+systemctl --user restart corpeti-castd
+```
+
+Measure the same way every time, e.g. photograph a millisecond stopwatch shown
+on both screens (Mirror), or film the laptop and TV together while dragging a
+window (Extend). Take at least 5 readings per row.
+
+| # | Variable | What it tells us |
+|---|---|---|
+| 0 | none | new baseline (compare with the old 90–110 ms Mirror / 120–140 ms Extend) |
+| 1 | `CORPETI_PLAYOUT_MS=10` | does the TV honour PTS? |
+| 2 | `CORPETI_PLAYOUT_MS=60` | if this adds ~40 ms over row 1, the TV presents at PTS and `=6` is worth a try; if nothing changes, the TV ignores PTS and the lead does not matter |
+| 3 | `CORPETI_AUDIO=off` | video-only stream (no sound on the TV). If much faster, the TV delays video to match its own audio output |
+| 4 | `CORPETI_AUDIO_LEAD_MS=20` | audio PTS lead equal to the video lead (default 50 ms). Listen for crackles |
+| 5 | `CORPETI_VIRTUAL_HZ=120` | Extend only: renders the virtual monitor at 120 Hz, so each sent frame is fresher |
+| 6 | `CORPETI_PES_UNBOUNDED=1` | old PES layout; should be ~17 ms slower if the TV's demuxer behaves like `tsdemux` |
+
+## TV settings worth trying
+
+These are outside the caster's control. Some may not exist on the Screen Share input:
+
+- Picture mode: **Game** (or Game Optimizer / Instant Game Response, if offered for this input).
+- TruMotion, noise reduction, and other motion/picture processing: off.
+- Wired Ethernet for the TV, or the laptop on 5 GHz close to the router: MS-MICE streams travel through the router.
