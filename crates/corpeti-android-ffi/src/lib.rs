@@ -16,13 +16,13 @@ use corpeti_core::{
 };
 use corpeti_mux::{AudioPayload, MpegTsMuxer, PacerConfig, RtpPacerSender};
 use corpeti_wfd::{
-    MiceClient, MiceDiscovery, MiceSession, RtspControlEvent, RtspSourceServer,
-    DEFAULT_WFD_RTSP_PORT,
+    DEFAULT_WFD_RTSP_PORT, MiceClient, MiceDiscovery, MiceSession, RtspControlEvent,
+    RtspSourceServer,
 };
-use crossbeam_channel::{bounded, Receiver, Sender};
-use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use jni::JNIEnv;
+use jni::objects::{JByteArray, JByteBuffer, JClass, JString};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -172,6 +172,8 @@ struct SourceClockMapper {
     anchor: Option<(u64, u64)>,
     last_src_us: Option<u64>,
     last_pts: Option<u64>,
+    /// Frame period in 90 kHz ticks; 0 keeps raw source spacing.
+    period_90k: u64,
 }
 
 fn max_lag_below_target(offset: u64, cap: u64) -> u64 {
@@ -179,30 +181,61 @@ fn max_lag_below_target(offset: u64, cap: u64) -> u64 {
 }
 
 impl SourceClockMapper {
+    /// Spacing is snapped to whole frame periods, so a sink presenting at PTS
+    /// on a 60 Hz panel never gets two frames in one vsync.
+    fn with_frame_rate(fps: u32) -> Self {
+        Self {
+            period_90k: 90_000 / fps.clamp(1, 240) as u64,
+            ..Self::default()
+        }
+    }
+
     fn map_video_pts(&mut self, pts_us: u64, pcr: u64, offset: u64) -> u64 {
-        // 50 ms skew window preserves exact 16.67 ms CFR timestamps from EglSurfacePacer even when
-        // MediaCodec takes 20-35 ms on a complex IDR keyframe (prevents spurious re-anchor bursts).
+        // Frames slower than the anchor (MediaCodec takes 20-35 ms on a complex IDR) may trail
+        // the target by up to 50 ms, bounded by MIN_PTS_LEAD_90K, so they keep exact CFR
+        // spacing. A frame faster than the anchor re-anchors down at once: otherwise one slow
+        // anchor frame (the first IDR, say) adds its extra delay to every later frame for the
+        // whole session. The anchor converges on the fastest path, whose lead is `offset`.
         const MAX_SKEW: u64 = 4_500; // 50 ms at 90 kHz
+        const MAX_AHEAD: u64 = 180; // 2 ms of scheduling jitter
         let target = pcr + offset;
         let valid = pts_us > 0;
         let candidate = match (self.anchor, self.last_src_us) {
             (Some((base_us, base_pts)), Some(prev)) if valid && pts_us > prev => {
-                let elapsed = (pts_us - base_us) as u128 * 90_000 / 1_000_000;
-                Some(base_pts + elapsed as u64)
+                let elapsed = ((pts_us - base_us) as u128 * 90_000 / 1_000_000) as u64;
+                Some((base_pts, elapsed))
             }
             _ => None,
         };
+        // Re-anchoring is decided on the unsnapped time, so snapping cannot trigger it.
         let max_lag = max_lag_below_target(offset, MAX_SKEW);
+        let period = self.period_90k;
+        let mut reanchored = false;
         let pts = match candidate {
-            Some(pts) if pts <= target + MAX_SKEW && pts + max_lag >= target => pts,
+            Some((base, elapsed))
+                if base + elapsed <= target + MAX_AHEAD && base + elapsed + max_lag >= target =>
+            {
+                match (elapsed + period / 2).checked_div(period) {
+                    None => base + elapsed,
+                    // One frame per period, and never closer to PCR than the minimum lead.
+                    Some(frames) => (base + frames * period)
+                        .max(self.last_pts.map_or(0, |prev| prev + period))
+                        .max(pcr + MIN_PTS_LEAD_90K),
+                }
+            }
             _ => {
-                self.anchor = valid.then_some((pts_us, target));
+                reanchored = true;
                 target
             }
         };
         self.last_src_us = valid.then_some(pts_us);
         // Never emit sub-8ms micro-bursts (<= 120 Hz) even across a forced clock re-anchor.
         let pts = pts.max(self.last_pts.map_or(0, |prev| prev + 750));
+        if reanchored {
+            // Anchor on what was sent: when the floor above held the PTS up, the next frames
+            // re-anchor again and step down by up to half a frame each until on target.
+            self.anchor = valid.then_some((pts_us, pts));
+        }
         self.last_pts = Some(pts);
         pts
     }
@@ -226,7 +259,11 @@ fn next_audio_pts(
     if next > target + MAX_SKEW {
         return None;
     }
-    let pts = if next + max_lag < target { aligned } else { next };
+    let pts = if next + max_lag < target {
+        aligned
+    } else {
+        next
+    };
     *cursor = Some(pts + step);
     Some(pts)
 }
@@ -422,7 +459,11 @@ impl AndroidCastSession {
             width: neg.video.width,
             height: neg.video.height,
             fps: neg.video.fps,
-            video_codec: if video_hevc { "hevc".into() } else { "h264".into() },
+            video_codec: if video_hevc {
+                "hevc".into()
+            } else {
+                "h264".into()
+            },
             audio_codec: if !audio_enabled {
                 "none".into()
             } else {
@@ -442,8 +483,8 @@ impl AndroidCastSession {
                 iframe_pacing_us: 6_000, // Spread large phone IDRs across 8-packet A-MPDU trains
                 pframe_pacing_us: 2_000,
                 max_burst_mbps: 60,
-                batch_packets: 8,        // 8-pkt (~10.6 KB) A-MPDU trains -> 802.11ax Block-Ack protection!
-                enable_qos_dscp: false,  // AC_BE avoids Pixel bcmdhd AC_VI short-retry tx_bad drops (24x lower loss!)
+                batch_packets: 8, // 8-pkt (~10.6 KB) A-MPDU trains -> 802.11ax Block-Ack protection!
+                enable_qos_dscp: false, // AC_BE avoids Pixel bcmdhd AC_VI short-retry tx_bad drops (24x lower loss!)
                 sndbuf_bytes: 4 * 1024 * 1024,
             },
             metrics.clone(),
@@ -544,7 +585,7 @@ impl AndroidCastSession {
                 let mut pcr_ts_buf = Vec::with_capacity(1024);
 
                 let session_epoch = Instant::now();
-                let mut src_clock = SourceClockMapper::default();
+                let mut src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                 let mut audio_pts_cursor: Option<u64> = None;
                 let mut first_video_sent = false;
 
@@ -580,7 +621,9 @@ impl AndroidCastSession {
                         if let Some(expected) = prev_cursor
                             && apts != expected
                         {
-                            pump_metrics.audio_pts_reanchors.fetch_add(1, Ordering::Relaxed);
+                            pump_metrics
+                                .audio_pts_reanchors
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                         audio_ts_buf.clear();
                         let payload = match aframe.codec {
@@ -627,7 +670,9 @@ impl AndroidCastSession {
                                 continue;
                             }
                             let q_us = vframe.ready_at.elapsed().as_micros() as u64;
-                            pump_metrics.last_queue_age_us.store(q_us, Ordering::Relaxed);
+                            pump_metrics
+                                .last_queue_age_us
+                                .store(q_us, Ordering::Relaxed);
 
                             if pump_await_idr.load(Ordering::Acquire) && !vframe.is_keyframe {
                                 pump_metrics.record_video_drop();
@@ -711,9 +756,7 @@ impl AndroidCastSession {
             error_slot,
             metrics,
             sampler: Mutex::new(TelemetrySampler::new_with_memory_path(
-                enc_label,
-                true,
-                "Surface",
+                enc_label, true, "Surface",
             )),
             rtsp_teardown_tx: Mutex::new(Some(teardown_tx)),
             mice_stream: Mutex::new(Some(mice_stream)),
@@ -744,7 +787,8 @@ impl AndroidCastSession {
                 nals.iter()
                     .any(|n| !n.data.is_empty() && ((n.data[0] >> 1) & 0x3F) == 33)
             } else {
-                nals.iter().any(|n| n.nal_type == corpeti_mux::h264::NAL_SPS)
+                nals.iter()
+                    .any(|n| n.nal_type == corpeti_mux::h264::NAL_SPS)
             };
             let cfg = self.codec_config.lock();
             if !already_has_sps && !cfg.is_empty() {
@@ -798,7 +842,9 @@ impl AndroidCastSession {
             match self.audio_tx.try_send(apkt) {
                 Ok(()) => {}
                 Err(crossbeam_channel::TrySendError::Full(f)) => {
-                    self.metrics.audio_channel_drops.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .audio_channel_drops
+                        .fetch_add(1, Ordering::Relaxed);
                     let _ = self.audio_rx_for_drop.try_recv();
                     let _ = self.audio_tx.try_send(f);
                 }
@@ -843,7 +889,9 @@ impl AndroidCastSession {
         match self.audio_tx.try_send(apkt) {
             Ok(()) => true,
             Err(crossbeam_channel::TrySendError::Full(f)) => {
-                self.metrics.audio_channel_drops.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .audio_channel_drops
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = self.audio_rx_for_drop.try_recv();
                 let _ = self.audio_tx.try_send(f);
                 true
@@ -859,8 +907,7 @@ impl AndroidCastSession {
         if self.local_idr_pending.swap(false, Ordering::AcqRel) {
             return EVENT_LOCAL_IDR_REQUESTED;
         }
-        self.event_state
-            .swap(EVENT_NONE as u32, Ordering::AcqRel) as i32
+        self.event_state.swap(EVENT_NONE as u32, Ordering::AcqRel) as i32
     }
 
     pub fn stats(&self) -> SessionStats {
@@ -1274,7 +1321,7 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeSc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use corpeti_sink::{run_sink_simulator, MiracastSinkConfig};
+    use corpeti_sink::{MiracastSinkConfig, run_sink_simulator};
 
     #[test]
     fn android_ffi_session_streams_h264_and_lpcm_to_miracast_sink() {
@@ -1290,8 +1337,8 @@ mod tests {
             max_duration: Some(Duration::from_secs(6)),
             trigger_m13_after: None,
         };
-        let sink_handle =
-            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+        let sink_handle = rt
+            .spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
 
         let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
 
@@ -1340,13 +1387,29 @@ mod tests {
         sink_stop.store(true, Ordering::Release);
 
         let sink_res = rt.block_on(sink_handle).unwrap().expect("sink ran");
-        assert!(sink_res.rtp_packets_received > 0, "sink should receive RTP packets");
-        assert!(sink_res.video_frames_received >= 5, "sink should receive video frames");
-        assert!(sink_res.audio_lpcm_packets >= 5, "sink should receive LPCM packets");
+        assert!(
+            sink_res.rtp_packets_received > 0,
+            "sink should receive RTP packets"
+        );
+        assert!(
+            sink_res.video_frames_received >= 5,
+            "sink should receive video frames"
+        );
+        assert!(
+            sink_res.audio_lpcm_packets >= 5,
+            "sink should receive LPCM packets"
+        );
         assert_eq!(sink_res.ts_cc_errors, 0, "zero MPEG-TS continuity errors");
-        assert!(sink_res.all_idrs_have_sps_pps, "all IDRs must carry SPS+PPS");
+        assert!(
+            sink_res.all_idrs_have_sps_pps,
+            "all IDRs must carry SPS+PPS"
+        );
         assert!(sink_res.all_frames_have_aud, "all frames must carry AUD");
-        assert_eq!(sink_res.sps_profile_idc, Some(100), "High profile SPS delivered");
+        assert_eq!(
+            sink_res.sps_profile_idc,
+            Some(100),
+            "High profile SPS delivered"
+        );
     }
 
     #[test]
@@ -1363,8 +1426,8 @@ mod tests {
             max_duration: Some(Duration::from_secs(6)),
             trigger_m13_after: None,
         };
-        let sink_handle =
-            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+        let sink_handle = rt
+            .spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
 
         let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
 
@@ -1389,8 +1452,7 @@ mod tests {
         let codec_cfg: &[u8] = &[
             0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27,
             0xE5, 0xC0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xF0, 0x3C,
-            0x60, 0xC6, 0x58,
-            0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
+            0x60, 0xC6, 0x58, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0,
         ];
         let idr_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33, 0xFF];
         let p_nal: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C, 0x41, 0xFF];
@@ -1418,15 +1480,24 @@ mod tests {
         );
 
         let sink_res = rt.block_on(sink_handle).unwrap().expect("sink ran");
-        assert!(sink_res.video_frames_received >= 5, "sink should receive video frames");
-        assert!(sink_res.audio_aac_packets >= 5, "sink should receive ADTS AAC-LC packets");
-        assert_eq!(sink_res.audio_lpcm_packets, 0, "should not emit LPCM when AAC negotiated");
+        assert!(
+            sink_res.video_frames_received >= 5,
+            "sink should receive video frames"
+        );
+        assert!(
+            sink_res.audio_aac_packets >= 5,
+            "sink should receive ADTS AAC-LC packets"
+        );
+        assert_eq!(
+            sink_res.audio_lpcm_packets, 0,
+            "should not emit LPCM when AAC negotiated"
+        );
         assert_eq!(sink_res.ts_cc_errors, 0, "zero MPEG-TS continuity errors");
     }
 
     #[test]
     fn source_clock_mapper_preserves_60hz_cfr_across_idr_jitter() {
-        let mut mapper = SourceClockMapper::default();
+        let mut mapper = SourceClockMapper::with_frame_rate(60);
         let offset = 7_200; // 80 ms
         let mut prev_pts = None;
         for i in 0..1_200u64 {
@@ -1448,6 +1519,66 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_anchor_frame_does_not_add_its_delay_to_later_frames() {
+        let mut m = SourceClockMapper::with_frame_rate(60);
+        // The first frame (an IDR) reached the pump 30 ms after its EGL tick...
+        let first = m.map_video_pts(1_000_000, 90_000 + 2_700, 1_800);
+        assert_eq!(first, 90_000 + 2_700 + 1_800);
+        // ...later frames take 3 ms. Their lead must return to the offset within a few
+        // frames (stepping down at most half a frame each), not stay 27 ms ahead of it.
+        let mut prev = first;
+        for i in 1..30u64 {
+            let src = 1_000_000 + i * 1_000_000 / 60;
+            let pcr = 90_000 + i * 1_500 + 270;
+            let pts = m.map_video_pts(src, pcr, 1_800);
+            assert!(
+                pts >= prev + 750,
+                "frame {i}: presentation step below 8.3 ms"
+            );
+            if i >= 4 {
+                assert!(
+                    pts <= pcr + 1_800 + 180,
+                    "frame {i} leads pcr by {}",
+                    pts - pcr
+                );
+                assert!(
+                    pts + 1 >= pcr + 1_800,
+                    "frame {i} lead {} below offset",
+                    pts - pcr
+                );
+            }
+            prev = pts;
+        }
+    }
+
+    #[test]
+    fn jittery_source_times_get_whole_frame_spacing_and_keep_their_lead() {
+        for offset in [1_800u64, 3_600, 7_200] {
+            let mut m = SourceClockMapper::with_frame_rate(60);
+            let mut prev: Option<u64> = None;
+            for i in 0..600u64 {
+                // EglSurfacePacer ticks (whole microseconds) and 0-3 ms of MediaCodec delay.
+                let src = 1_000_000 + i * 1_000_000 / 60;
+                let pcr = 90_000 + i * 1_500 + [0, 270, 90, 180, 30][(i % 5) as usize];
+                let pts = m.map_video_pts(src, pcr, offset);
+                assert!(
+                    pts >= pcr + MIN_PTS_LEAD_90K,
+                    "offset {offset} frame {i}: lead too small"
+                );
+                assert!(
+                    pts <= pcr + offset + 180,
+                    "offset {offset} frame {i}: lead {} too big",
+                    pts - pcr
+                );
+                if let Some(p) = prev {
+                    assert_eq!(pts - p, 1_500, "offset {offset} frame {i}: off-grid step");
+                }
+                prev = Some(pts);
+            }
+        }
+    }
+
+    #[test]
     fn android_ffi_stop_is_idempotent_for_split_teardown_and_destroy() {
         let rt = runtime();
         let sink_stop = Arc::new(AtomicBool::new(false));
@@ -1461,8 +1592,8 @@ mod tests {
             max_duration: Some(Duration::from_secs(5)),
             trigger_m13_after: None,
         };
-        let sink_handle =
-            rt.spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
+        let sink_handle = rt
+            .spawn(async move { run_sink_simulator(sink_cfg, sink_stop_w, Some(ready_tx)).await });
         let (mice_addr, _) = rt.block_on(ready_rx).expect("sink ready");
 
         let session = AndroidCastSession::start(
