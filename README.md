@@ -17,7 +17,7 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
 - **Ultra-Low-Latency Hardware Video Pipeline**:
   - Dynamic in-process AMD/Intel VA-API (`vah264enc` High Profile L4.2 & WFD-R2 `vah265enc` H.265/HEVC), NVIDIA NVENC, and x264 fallback — no C `-devel` headers required to build.
   - Pure-Rust WFD MPEG-TS muxer (`corpeti-mux`, ~13 µs median mux time) eliminating GStreamer `mpegtsmux`'s 50–150 ms collectpads holdback.
-  - Pure-Rust H.264 SPS VUI patch (`max_dec_frame_buffering = 1`) and 20 ms default video playout delay (`10–500 ms` configurable) plus MS-WFDPE low-latency sink signaling.
+  - Pure-Rust H.264 SPS VUI patch (`max_dec_frame_buffering = 1`) and 20 ms default video playout delay (`6–500 ms` configurable) plus MS-WFDPE low-latency sink signaling.
   - Microsecond-paced 7-TS-packet (1316-byte) RTP/UDP bursts marked with `IP_TOS = 0x88` (DSCP AF41 / Wi-Fi WMM Video priority).
 - **Native Display Modes & Zero-Disconnect Live Switching**:
   - **Extend**: Creates a real virtual monitor via `org.gnome.Mutter.ScreenCast.RecordVirtual` + `DisplayConfig` that appears directly in **GNOME Settings → Displays** (preserving your laptop's fractional HiDPI scale and Dash to Panel layout).
@@ -169,7 +169,7 @@ corpeti-cast stop
 
 ### Tuning Latency
 The local encode/mux/pace path is a few milliseconds; most remaining delay is TV-side buffering:
-- `--playout-ms <10–500>` (default `20`): how far video PTS leads PCR. Lower = less TV buffering; increase (e.g. `40`–`60`) on congested 2.4 GHz Wi-Fi if you see stutter.
+- `--playout-ms <6–500>` (default `20`): how far video PTS leads PCR. Lower = less TV buffering; increase (e.g. `40`–`60`) on congested 2.4 GHz Wi-Fi if you see stutter.
 - `--sink-latency low|normal|high|off` (default `low`): requests MS-WFDPE low-latency receiver buffering on compatible MS-MICE sinks.
 - Enable **Game Mode** on your TV's Screen Share input if available for the lowest glass-to-glass latency.
 
@@ -178,6 +178,8 @@ For GUI/Quick Settings casts, you can override defaults on the daemon:
 systemctl --user set-environment CORPETI_PLAYOUT_MS=40 CORPETI_SINK_LATENCY=low
 systemctl --user restart corpeti-castd
 ```
+
+Each one-second log line reports `cap->send=avg/max`: the time from PipeWire handing over a captured frame to its last RTP packet leaving the laptop. Add the compositor's own render-to-capture time (up to one frame) and the rest of a glass-to-glass measurement is network and TV. See [docs/LATENCY_TESTING.md](docs/LATENCY_TESTING.md) for the TV A/B experiments (`CORPETI_AUDIO=off`, `CORPETI_AUDIO_LEAD_MS`, `CORPETI_VIRTUAL_HZ`, …).
 
 ### Local Sink Simulator & Benchmark
 Test end-to-end without a physical TV:

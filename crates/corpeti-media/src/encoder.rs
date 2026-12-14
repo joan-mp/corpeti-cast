@@ -149,6 +149,8 @@ pub struct EncodedVideoFrame {
     pub pts_90k: u64,
     /// Instant when this encoded frame emerged from `appsink`.
     pub ready_at: Instant,
+    /// Instant the raw frame left `pipewiresrc` (`None` for synthetic or rate-converted sources).
+    pub captured_at: Option<Instant>,
     /// Estimated encode turnaround time in microseconds.
     pub encode_us: u64,
     /// Inter-frame gap since the previous encoded sample in microseconds.
@@ -210,6 +212,7 @@ impl VideoEncoderHandle {
         let repeat_counter = Arc::new(AtomicU64::new(0));
         let dropped_counter = Arc::new(AtomicU64::new(0));
         let idr_recovery_counter = Arc::new(AtomicU64::new(0));
+        let arrivals: ArrivalLog = Default::default();
 
         let (pipeline, enc_element, sink, memory_path, negotiated_caps) = match &source {
             VideoSourceKind::PipeWire {
@@ -241,7 +244,7 @@ impl VideoEncoderHandle {
                     let src = pipewire_source(*node_id, *fd, *is_virtual, config, true);
                     let dmabuf_desc = build_encoder_tail(&src, kind, config, h264_profile, *is_virtual);
                     info!("Starting ZERO-COPY DMA-BUF video encoder [{}]: {}", kind.name(), dmabuf_desc);
-                    match start_and_verify_pipewire_pipeline(gst, &dmabuf_desc, Duration::from_millis(2500)) {
+                    match start_and_verify_pipewire_pipeline(gst, &dmabuf_desc, Duration::from_millis(2500), config.fps.max(1), &arrivals) {
                         Ok((pipe, venc, vsink, caps)) => {
                             info!("Negotiated PipeWire DMA-BUF caps: {}", caps);
                             launched = Some((pipe, venc, vsink, "DMABuf".to_string(), Some(caps)));
@@ -275,6 +278,8 @@ impl VideoEncoderHandle {
                             gst,
                             &fallback_desc,
                             Duration::from_millis(2500),
+                            config.fps.max(1),
+                            &arrivals,
                         )
                         .with_context(|| {
                             format!(
@@ -321,6 +326,7 @@ impl VideoEncoderHandle {
         let worker_repeat_cnt = repeat_counter.clone();
         let worker_drop_cnt = dropped_counter.clone();
         let worker_idr_rec_cnt = idr_recovery_counter.clone();
+        let worker_arrivals = arrivals.clone();
 
         let worker = std::thread::Builder::new()
             .name("corpeti-venc".into())
@@ -350,6 +356,8 @@ impl VideoEncoderHandle {
                     match sink.try_pull_sample_full(40_000_000) {
                         Some(sample) => {
                             let ready_at = Instant::now();
+                            // One encoder input per output, in order (see `install_frame_limiter`).
+                            let captured_at = worker_arrivals.lock().pop_front().map(|(_, at)| at);
                             let gap_us = last_frame_at
                                 .map(|prev| ready_at.duration_since(prev).as_micros() as u64)
                                 .unwrap_or(0);
@@ -426,11 +434,13 @@ impl VideoEncoderHandle {
                                 );
                             }
 
+
                             let frame = EncodedVideoFrame {
                                 data: sample.data,
                                 raw_pts_ns: sample.pts_ns,
                                 pts_90k,
                                 ready_at,
+                                captured_at,
                                 encode_us,
                                 gap_us,
                                 is_fresh,
@@ -561,7 +571,7 @@ fn prime_mutter_virtual_crtc<F: FnOnce()>(
 ) -> Result<()> {
     let w = config.width;
     let h = config.height;
-    let fps = config.fps.max(1);
+    let fps = virtual_capture_hz(config);
     let prime_desc = format!(
         "pipewiresrc name=primepw path={node_id} client-name=corpeti-prime do-timestamp=true provide-clock=false min-buffers=6 keepalive-time=100 ! \
          video/x-raw(memory:DMABuf),width={w},height={h},max-framerate={fps}/1 ! \
@@ -627,8 +637,14 @@ fn start_and_verify_pipewire_pipeline(
     gst: &'static GstDyn,
     desc: &str,
     timeout: Duration,
+    fps: u32,
+    arrivals: &ArrivalLog,
 ) -> Result<(Arc<GstElement>, Arc<GstElement>, GstElement, String)> {
     let pipe = Arc::new(gst.parse_launch(desc).context("parse PipeWire video pipeline")?);
+    if desc.contains("name=vlimit") && !install_frame_limiter(&pipe, fps, arrivals) {
+        let _ = pipe.set_state(GST_STATE_NULL);
+        bail!("could not install the frame limiter probe");
+    }
     let vsink = pipe
         .get_by_name("vsink")
         .ok_or_else(|| anyhow!("missing vsink in video pipeline"))?;
@@ -712,6 +728,112 @@ fn quick_payload_signature(data: &[u8]) -> u64 {
     h
 }
 
+/// Passes at most `fps` frames per second the moment they arrive.
+///
+/// `videorate` needs the *next* buffer before it releases the current one, so
+/// every frame waited one compositor interval (6 ms from a 180 Hz panel, up to
+/// 17 ms from a 60 Hz virtual monitor). This limiter decides on arrival and
+/// never duplicates. Credit is capped at `slack`, so motion after an idle period
+/// cannot burst above the negotiated rate.
+#[derive(Debug, Clone)]
+pub struct FrameLimiter {
+    period_ns: u64,
+    slack_ns: u64,
+    next_ns: Option<u64>,
+}
+
+impl FrameLimiter {
+    pub fn new(fps: u32) -> Self {
+        let period_ns = 1_000_000_000 / fps.max(1) as u64;
+        // Half a period absorbs compositor jitter (a late frame followed by an
+        // early one) without dropping frames from a source already at `fps`.
+        Self { period_ns, slack_ns: period_ns / 2, next_ns: None }
+    }
+
+    /// `now_ns` is a monotonic arrival time. Returns true to keep the frame.
+    pub fn admit(&mut self, now_ns: u64) -> bool {
+        if self.next_ns.is_some_and(|next| now_ns < next) {
+            return false;
+        }
+        let earliest = now_ns + self.period_ns - self.slack_ns;
+        self.next_ns = Some(self.next_ns.map_or(earliest, |next| (next + self.period_ns).max(earliest)));
+        true
+    }
+}
+
+/// Recent (PTS, arrival instant) pairs of frames admitted by the limiter,
+/// used to report capture-to-send latency per encoded frame.
+type ArrivalLog = Arc<parking_lot::Mutex<std::collections::VecDeque<(u64, Instant)>>>;
+
+/// Rate requested from Mutter's virtual monitor (`VideoEncodeConfig::virtual_capture_hz`,
+/// overridden by `CORPETI_VIRTUAL_HZ`). Rendering it faster than the stream shortens every
+/// redraw/paint wait on that monitor; the limiter still sends `fps` frames per second.
+fn virtual_capture_hz(cfg: &VideoEncodeConfig) -> u32 {
+    let fps = cfg.fps.max(1);
+    std::env::var("CORPETI_VIRTUAL_HZ")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(cfg.virtual_capture_hz)
+        .clamp(fps, 240)
+}
+
+/// `CORPETI_VIDEORATE=1` restores the previous `videorate` rate conversion.
+fn use_videorate() -> bool {
+    std::env::var("CORPETI_VIDEORATE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Announces a fixed `fps` in place of PipeWire's variable rate (`framerate=0/1`).
+fn with_fixed_framerate(caps: &str, fps: u32) -> Option<String> {
+    let fixed = format!("framerate=(fraction){fps}/1");
+    caps.contains("framerate=(fraction)0/1")
+        .then(|| caps.replacen("framerate=(fraction)0/1", &fixed, 1))
+}
+
+/// Installs the frame limiter on `vlimit`, and records when each admitted frame
+/// reaches the encoder so the worker can report capture-to-send latency.
+///
+/// Arrival is matched to the encoder's input by PTS (`vapostproc` keeps it), then
+/// to its output by order: the encoder has no B-frames and emits one frame per
+/// input, but it shifts output PTS (`min-pts`), so PTS cannot be matched there.
+fn install_frame_limiter(pipe: &GstElement, fps: u32, arrivals: &ArrivalLog) -> bool {
+    let (Some(vlimit), Some(venc)) = (pipe.get_by_name("vlimit"), pipe.get_by_name("venc")) else {
+        return false;
+    };
+    let admitted: ArrivalLog = Default::default();
+    let epoch = Instant::now();
+    let mut limiter = FrameLimiter::new(fps);
+    let log = admitted.clone();
+    let limited = vlimit.add_buffer_probe("src", move |pts| {
+        let now = Instant::now();
+        let keep = limiter.admit(now.duration_since(epoch).as_nanos() as u64);
+        if keep {
+            let mut log = log.lock();
+            if log.len() >= 16 {
+                log.pop_front();
+            }
+            log.push_back((pts, now));
+        }
+        keep
+    });
+    let announced = vlimit.add_caps_event_rewrite("src", move |caps| with_fixed_framerate(caps, fps));
+    let to_encoder = arrivals.clone();
+    let tracked = venc.add_buffer_probe("sink", move |pts| {
+        // Frames the leaky queue dropped never reach this point.
+        let mut log = admitted.lock();
+        while log.front().is_some_and(|&(p, _)| p != pts) {
+            log.pop_front();
+        }
+        let at = log.pop_front().map_or_else(Instant::now, |(_, at)| at);
+        let mut out = to_encoder.lock();
+        if out.len() >= 16 {
+            out.pop_front();
+        }
+        out.push_back((pts, at));
+        true
+    });
+    limited && announced && tracked
+}
+
 /// Convert the compositor's variable cadence to the negotiated video clock.
 fn raw_frame_rate(fps: u32, dmabuf: bool) -> String {
     let memory = if dmabuf { "(memory:DMABuf)" } else { "" };
@@ -744,7 +866,8 @@ fn pipewire_source(
     if is_virtual {
         // RecordVirtual needs size/max rate upstream. Its actual stream is
         // variable (framerate=0/1), just like RecordMonitor on a physical panel.
-        caps.push_str(&format!(",width={},height={},max-framerate={fps}/1", cfg.width, cfg.height));
+        let hz = virtual_capture_hz(cfg);
+        caps.push_str(&format!(",width={},height={},max-framerate={hz}/1", cfg.width, cfg.height));
     }
     // Feed videorate's one-buffer lookahead even when GNOME reports no damage.
     let keepalive_ms = 1_000u32.div_ceil(fps);
@@ -754,11 +877,18 @@ fn pipewire_source(
     // starving keepalive to 2-17 fps; likely a skewed first-buffer sync anchor.
     // On the system clock the wait was 0.1 ms with a steady 30 fps (3/3 fresh
     // virtual monitors). Mirror waited <1 ms with either clock.
-    let rate = raw_frame_rate(fps, dmabuf);
+    let caps_and_rate = if use_videorate() {
+        format!("{caps} ! {}", raw_frame_rate(fps, dmabuf))
+    } else {
+        // Frames pass through on arrival (see `FrameLimiter`). The caps event
+        // leaving `vlimit` is rewritten to announce the negotiated rate to the
+        // encoder; PipeWire itself still negotiates its variable rate (0/1).
+        format!("capsfilter name=vlimit caps=\"{caps}\"")
+    };
     format!(
         "pipewiresrc name=pwsrc {fd_prop}path={node_id} client-name=corpeti-cast \
          do-timestamp=true provide-clock=false min-buffers=6 keepalive-time={keepalive_ms} resend-last=true ! \
-         {caps} ! {rate} ! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0"
+         {caps_and_rate} ! queue leaky=downstream max-size-buffers=1 max-size-time=0 max-size-bytes=0"
     )
 }
 
@@ -967,12 +1097,63 @@ mod tests {
                 assert!(src.contains("keepalive-time=34"));
                 assert!(src.contains("provide-clock=false"), "capture must not sync to the PipeWire graph clock");
                 assert_eq!(src.contains("max-framerate=30/1"), virtual_display);
-                let (_, after_rate) = src.split_once("videorate ").unwrap();
-                assert!(!after_rate.contains("drop-only=true"));
-                assert!(after_rate.contains(",framerate=30/1 ! queue leaky=downstream"));
-                assert_eq!(after_rate.contains("memory:DMABuf"), dmabuf);
+                assert!(!src.contains("videorate"), "videorate holds every frame for one input interval");
+                assert!(src.contains("capsfilter name=vlimit caps=\"video/x-raw"));
+                assert!(src.contains("\" ! queue leaky=downstream"));
+                assert_eq!(src.contains("memory:DMABuf"), dmabuf);
+                // The quoted caps (e.g. the SysMem `{BGRx,...}` list) must still parse.
+                GstDyn::global().unwrap().parse_launch(&format!("{src} ! fakesink")).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn only_the_variable_pipewire_rate_is_replaced() {
+        let caps = "video/x-raw(memory:DMABuf), format=(string)DMA_DRM, framerate=(fraction)0/1, max-framerate=(fraction)60/1";
+        assert_eq!(
+            with_fixed_framerate(caps, 60).as_deref(),
+            Some("video/x-raw(memory:DMABuf), format=(string)DMA_DRM, framerate=(fraction)60/1, max-framerate=(fraction)60/1")
+        );
+        assert_eq!(with_fixed_framerate("video/x-raw, framerate=(fraction)30/1", 60), None);
+    }
+
+    const MS: u64 = 1_000_000;
+
+    fn admitted(fps: u32, arrivals: impl IntoIterator<Item = u64>) -> Vec<u64> {
+        let mut limiter = FrameLimiter::new(fps);
+        arrivals.into_iter().filter(|&t| limiter.admit(t)).collect()
+    }
+
+    #[test]
+    fn limiter_passes_a_matching_jittery_rate_untouched() {
+        // 60 Hz virtual monitor with ±3 ms compositor jitter into a 60 fps stream.
+        let input: Vec<u64> = (0..600u64)
+            .map(|i| 1_000 * MS + i * 16_666_667 + [0, 3, 0, 0, 2, 0][i as usize % 6] * MS - [0, 0, 3, 0, 0, 2][i as usize % 6] * MS)
+            .collect();
+        assert_eq!(admitted(60, input.clone()), input);
+    }
+
+    #[test]
+    fn limiter_converts_a_fast_panel_without_exceeding_the_stream_rate() {
+        for hz in [120u64, 144, 165, 180, 240] {
+            let input = (0..hz * 10).map(|i| i * 1_000_000_000 / hz);
+            let out = admitted(60, input);
+            let per_second = out.len() as f64 / 10.0;
+            assert!((55.0..=60.5).contains(&per_second), "{hz} Hz -> {per_second} fps");
+            assert!(out.windows(2).all(|w| w[1] - w[0] >= 8 * MS), "{hz} Hz: frames closer than the slack allows");
+        }
+    }
+
+    #[test]
+    fn limiter_does_not_burst_after_an_idle_desktop() {
+        // Ten seconds at 5 fps, then 180 Hz motion: the first second of motion
+        // must stay at the stream rate, not spend idle credit.
+        let idle = (0..50u64).map(|i| i * 200 * MS);
+        let motion = (0..180u64).map(|i| 10_000 * MS + i * 1_000_000_000 / 180);
+        let out = admitted(60, idle.chain(motion));
+        let burst = out.iter().filter(|&&t| t >= 10_000 * MS).count();
+        assert!(burst <= 61, "{burst} frames in the first second of motion");
+        assert!(burst >= 55);
     }
 
     #[test]

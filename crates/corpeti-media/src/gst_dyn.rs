@@ -142,6 +142,39 @@ type FnGErrorFree = unsafe extern "C" fn(*mut GError);
 type FnGFree = unsafe extern "C" fn(*mut c_void);
 type FnGObjectSetUint = unsafe extern "C" fn(*mut c_void, *const c_char, c_uint, ...);
 type FnGObjectSetInt = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, ...);
+type FnGstPadProbeCallback = unsafe extern "C" fn(*mut c_void, *mut GstPadProbeInfo, *mut c_void) -> c_int;
+type FnGDestroyNotify = unsafe extern "C" fn(*mut c_void);
+type FnGstPadAddProbe = unsafe extern "C" fn(
+    *mut c_void,
+    c_uint,
+    FnGstPadProbeCallback,
+    *mut c_void,
+    Option<FnGDestroyNotify>,
+) -> std::ffi::c_ulong;
+
+type FnGstEventGetStructure = unsafe extern "C" fn(*mut c_void) -> *const c_void;
+type FnGstStructureGetName = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type FnGstEventParseCaps = unsafe extern "C" fn(*mut c_void, *mut *mut c_void);
+type FnGstCapsFromString = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type FnGstEventNewCaps = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+
+/// `GST_PAD_PROBE_TYPE_BUFFER`.
+const GST_PAD_PROBE_TYPE_BUFFER: c_uint = 1 << 4;
+/// `GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM`.
+const GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM: c_uint = 1 << 6;
+/// `GstPadProbeReturn` values.
+const GST_PAD_PROBE_DROP: c_int = 0;
+const GST_PAD_PROBE_OK: c_int = 1;
+
+/// ABI-exact leading fields of `GstPadProbeInfo` (GStreamer 1.x, 64-bit Linux).
+#[repr(C)]
+pub struct GstPadProbeInfo {
+    probe_type: c_uint,
+    id: std::ffi::c_ulong,
+    data: *mut c_void,
+    offset: u64,
+    size: c_uint,
+}
 
 // Note: We avoid reading `GstMessage.type` by raw offset; instead we pop ERROR and EOS separately
 // via `gst_bus_pop_filtered` so there is ZERO struct-layout dependence on `GstMessage`!
@@ -181,6 +214,12 @@ pub struct GstDyn {
     g_free: FnGFree,
     g_object_set_uint: FnGObjectSetUint,
     g_object_set_int: FnGObjectSetInt,
+    gst_pad_add_probe: FnGstPadAddProbe,
+    gst_event_get_structure: FnGstEventGetStructure,
+    gst_structure_get_name: FnGstStructureGetName,
+    gst_event_parse_caps: FnGstEventParseCaps,
+    gst_caps_from_string: FnGstCapsFromString,
+    gst_event_new_caps: FnGstEventNewCaps,
 }
 
 unsafe impl Send for GstDyn {}
@@ -251,6 +290,12 @@ impl GstDyn {
                 g_free: *lib_glib.get(b"g_free\0")?,
                 g_object_set_uint: *lib_gobject.get(b"g_object_set\0")?,
                 g_object_set_int: *lib_gobject.get(b"g_object_set\0")?,
+                gst_pad_add_probe: *lib_gst.get(b"gst_pad_add_probe\0")?,
+                gst_event_get_structure: *lib_gst.get(b"gst_event_get_structure\0")?,
+                gst_structure_get_name: *lib_gst.get(b"gst_structure_get_name\0")?,
+                gst_event_parse_caps: *lib_gst.get(b"gst_event_parse_caps\0")?,
+                gst_caps_from_string: *lib_gst.get(b"gst_caps_from_string\0")?,
+                gst_event_new_caps: *lib_gst.get(b"gst_event_new_caps\0")?,
                 _lib_gst: lib_gst,
                 _lib_app: lib_app,
                 _lib_video: lib_video,
@@ -418,6 +463,133 @@ impl GstElement {
             let out = CStr::from_ptr(raw).to_string_lossy().into_owned();
             (self.gst.g_free)(raw as *mut c_void);
             Some(out)
+        }
+    }
+
+    /// Installs a buffer probe on a static pad. `keep` receives each buffer's PTS (ns, or
+    /// `GST_CLOCK_TIME_NONE`) on the streaming thread and returns false to drop the buffer.
+    /// The closure is freed when the probe is removed with its pad.
+    pub fn add_buffer_probe<F>(&self, pad_name: &str, keep: F) -> bool
+    where
+        F: FnMut(u64) -> bool + Send + 'static,
+    {
+        unsafe extern "C" fn trampoline<F: FnMut(u64) -> bool>(
+            _pad: *mut c_void,
+            info: *mut GstPadProbeInfo,
+            user_data: *mut c_void,
+        ) -> c_int {
+            unsafe {
+                let keep = &mut *(user_data as *mut F);
+                let buf = if info.is_null() { std::ptr::null() } else { (*info).data as *const GstBuffer };
+                let pts = if buf.is_null() { GST_CLOCK_TIME_NONE } else { (*buf).pts };
+                if keep(pts) { GST_PAD_PROBE_OK } else { GST_PAD_PROBE_DROP }
+            }
+        }
+        unsafe extern "C" fn free_closure<F>(user_data: *mut c_void) {
+            unsafe { drop(Box::from_raw(user_data as *mut F)) };
+        }
+
+        let Ok(cstr) = CString::new(pad_name) else {
+            return false;
+        };
+        unsafe {
+            let pad = (self.gst.gst_element_get_static_pad)(self.ptr, cstr.as_ptr());
+            if pad.is_null() {
+                return false;
+            }
+            let user_data = Box::into_raw(Box::new(keep)) as *mut c_void;
+            let id = (self.gst.gst_pad_add_probe)(
+                pad,
+                GST_PAD_PROBE_TYPE_BUFFER,
+                trampoline::<F>,
+                user_data,
+                Some(free_closure::<F>),
+            );
+            (self.gst.gst_object_unref)(pad);
+            id != 0
+        }
+    }
+
+    /// Rewrites CAPS events leaving a static pad: `rewrite` gets the caps string and returns
+    /// replacement caps, or `None` to forward them unchanged. Upstream negotiation (caps
+    /// queries) is untouched, so the element before the pad still negotiates its real caps.
+    pub fn add_caps_event_rewrite<F>(&self, pad_name: &str, rewrite: F) -> bool
+    where
+        F: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    {
+        struct Ctx<F> {
+            gst: &'static GstDyn,
+            rewrite: F,
+        }
+        unsafe extern "C" fn trampoline<F: Fn(&str) -> Option<String>>(
+            _pad: *mut c_void,
+            info: *mut GstPadProbeInfo,
+            user_data: *mut c_void,
+        ) -> c_int {
+            unsafe {
+                let ctx = &*(user_data as *const Ctx<F>);
+                let gst = ctx.gst;
+                let event = if info.is_null() { std::ptr::null_mut() } else { (*info).data };
+                if event.is_null() {
+                    return GST_PAD_PROBE_OK;
+                }
+                let st = (gst.gst_event_get_structure)(event);
+                if st.is_null() {
+                    return GST_PAD_PROBE_OK;
+                }
+                let name = (gst.gst_structure_get_name)(st);
+                if name.is_null() || CStr::from_ptr(name).to_bytes() != b"GstEventCaps" {
+                    return GST_PAD_PROBE_OK;
+                }
+                let mut caps: *mut c_void = std::ptr::null_mut();
+                (gst.gst_event_parse_caps)(event, &mut caps);
+                if caps.is_null() {
+                    return GST_PAD_PROBE_OK;
+                }
+                let raw = (gst.gst_caps_to_string)(caps);
+                if raw.is_null() {
+                    return GST_PAD_PROBE_OK;
+                }
+                let current = CStr::from_ptr(raw).to_string_lossy().into_owned();
+                (gst.g_free)(raw as *mut c_void);
+                let Some(new_caps) = (ctx.rewrite)(&current).and_then(|c| CString::new(c).ok()) else {
+                    return GST_PAD_PROBE_OK;
+                };
+                let caps = (gst.gst_caps_from_string)(new_caps.as_ptr());
+                if caps.is_null() {
+                    return GST_PAD_PROBE_OK;
+                }
+                let new_event = (gst.gst_event_new_caps)(caps);
+                (gst.gst_mini_object_unref)(caps);
+                if !new_event.is_null() {
+                    (gst.gst_mini_object_unref)(event);
+                    (*info).data = new_event;
+                }
+                GST_PAD_PROBE_OK
+            }
+        }
+        unsafe extern "C" fn free_ctx<F>(user_data: *mut c_void) {
+            unsafe { drop(Box::from_raw(user_data as *mut Ctx<F>)) };
+        }
+
+        let Ok(cstr) = CString::new(pad_name) else {
+            return false;
+        };
+        unsafe {
+            let pad = (self.gst.gst_element_get_static_pad)(self.ptr, cstr.as_ptr());
+            if pad.is_null() {
+                return false;
+            }
+            let ctx = Box::into_raw(Box::new(Ctx { gst: self.gst, rewrite })) as *mut c_void;
+            let id = (self.gst.gst_pad_add_probe)(
+                pad,
+                GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                trampoline::<F>,
+                ctx,
+                Some(free_ctx::<F>),
+            );
+            (self.gst.gst_object_unref)(pad);
+            id != 0
         }
     }
 

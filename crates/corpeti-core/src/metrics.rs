@@ -69,6 +69,10 @@ pub struct AtomicPipelineMetrics {
     pub last_pace_latency_us: AtomicU64,
     pub last_queue_age_us: AtomicU64,
     pub window_max_frame_gap_us: AtomicU64,
+    /// Capture (pipewiresrc output) to last RTP packet sent, summed over the log window.
+    pub window_src_latency_sum_us: AtomicU64,
+    pub window_src_latency_count: AtomicU64,
+    pub window_src_latency_max_us: AtomicU64,
     pub last_keepalive_rtt_us: AtomicU64,
     pub target_bitrate_kbps: AtomicU64,
     pub socket_eagain_events: AtomicU64,
@@ -101,6 +105,20 @@ impl AtomicPipelineMetrics {
         }
         self.window_max_frame_gap_us
             .fetch_max(gap_us, Ordering::Relaxed);
+    }
+
+    pub fn record_source_latency(&self, us: u64) {
+        self.window_src_latency_sum_us.fetch_add(us, Ordering::Relaxed);
+        self.window_src_latency_count.fetch_add(1, Ordering::Relaxed);
+        self.window_src_latency_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// Returns `(average, max)` capture-to-send latency in ms since the last call.
+    pub fn take_source_latency_ms(&self) -> Option<(f64, f64)> {
+        let sum = self.window_src_latency_sum_us.swap(0, Ordering::Relaxed);
+        let n = self.window_src_latency_count.swap(0, Ordering::Relaxed);
+        let max = self.window_src_latency_max_us.swap(0, Ordering::Relaxed);
+        (n > 0).then(|| (sum as f64 / n as f64 / 1000.0, max as f64 / 1000.0))
     }
 
     pub fn record_video_drop(&self) {

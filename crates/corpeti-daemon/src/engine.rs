@@ -252,6 +252,40 @@ fn apply_latency_env_overrides(session_id: u64, config: &mut CastSessionConfig) 
     }
 }
 
+/// TV-side latency experiments, read from the daemon environment at cast start
+/// so they can be A/B tested on a real TV by restarting only the daemon.
+#[derive(Debug, Default, Clone, Copy)]
+struct LatencyExperiments {
+    /// `CORPETI_AUDIO=off`: send no audio stream (video PID only in the PMT).
+    /// Tests whether the sink slaves video to its own audio output delay.
+    video_only: bool,
+    /// `CORPETI_AUDIO_LEAD_MS`: audio PTS lead over PCR (default 50 ms).
+    audio_lead_ms: Option<u32>,
+    /// `CORPETI_PES_UNBOUNDED=1`: previous unbounded video PES length.
+    unbounded_video_pes: bool,
+}
+
+impl LatencyExperiments {
+    fn from_env(session_id: u64) -> Self {
+        let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase());
+        let exp = Self {
+            video_only: var("CORPETI_AUDIO").is_some_and(|v| matches!(v.as_str(), "off" | "0" | "none")),
+            audio_lead_ms: var("CORPETI_AUDIO_LEAD_MS")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|ms| ms.clamp(config_min_playout_ms(), 500)),
+            unbounded_video_pes: var("CORPETI_PES_UNBOUNDED").is_some_and(|v| v == "1"),
+        };
+        if exp.video_only || exp.audio_lead_ms.is_some() || exp.unbounded_video_pes {
+            info!("[session={}] Latency experiments active: {:?}", session_id, exp);
+        }
+        exp
+    }
+}
+
+fn config_min_playout_ms() -> u32 {
+    corpeti_core::config::MIN_PLAYOUT_DELAY_MS
+}
+
 /// The pacer finishes an IDR within 2 ms after its PCR stamp. Every PTS must
 /// lead its PCR by at least 5 ms (450 ticks) so the sink never receives data
 /// after its own presentation time even at 15–20 ms playout delay.
@@ -269,25 +303,51 @@ struct SourceClockMapper {
     anchor: Option<(u64, u64)>,
     last_src_ns: Option<u64>,
     last_pts: Option<u64>,
+    /// Frame period in 90 kHz ticks; 0 keeps raw capture spacing.
+    period_90k: u64,
 }
 
 impl SourceClockMapper {
+    /// Frames are admitted on arrival, so capture spacing carries compositor
+    /// jitter (a frame one 180 Hz vsync late, the next one on time). A sink that
+    /// presents at PTS on a 60 Hz panel could then land two frames in one vsync
+    /// and drop one. Spacing is snapped to whole frame periods instead.
+    fn with_frame_rate(fps: u32) -> Self {
+        Self { period_90k: 90_000 / fps.clamp(1, 240) as u64, ..Self::default() }
+    }
+
     fn map_video_pts(&mut self, raw_ns: u64, pcr: u64, offset: u64) -> u64 {
-        // Allow scheduling jitter, but never schedule a backlog of old frames.
+        // Frames that took longer than the anchor to reach the pump may trail
+        // the target (bounded by MIN_PTS_LEAD_90K). A frame that arrives
+        // faster than the anchor re-anchors down at once: otherwise one slow
+        // anchor frame (the first IDR, say) adds its extra delay to every
+        // later frame. The anchor converges on the fastest path, so the lead
+        // is `offset` for that path and shrinks only for slower frames.
         const MAX_SKEW: u64 = 1_800; // 20 ms at 90 kHz
+        const MAX_AHEAD: u64 = 180; // 2 ms of scheduling jitter
         let target = pcr + offset;
         let valid = raw_ns != GST_CLOCK_TIME_NONE;
         let candidate = match (self.anchor, self.last_src_ns) {
             (Some((base_ns, base_pts)), Some(prev)) if valid && raw_ns > prev => {
-                let elapsed = (raw_ns - base_ns) as u128 * 90_000 / 1_000_000_000;
-                Some(base_pts + elapsed as u64)
+                let elapsed = ((raw_ns - base_ns) as u128 * 90_000 / 1_000_000_000) as u64;
+                Some((base_pts, elapsed))
             }
             _ => None,
         };
         // Late source spacing may trail the target only while PTS still leads PCR.
+        // Re-anchoring is decided on the unsnapped time, so snapping cannot trigger it.
         let max_lag = max_lag_below_target(offset, MAX_SKEW);
+        let period = self.period_90k;
         let pts = match candidate {
-            Some(pts) if pts <= target + MAX_SKEW && pts + max_lag >= target => pts,
+            Some((base, elapsed)) if base + elapsed <= target + MAX_AHEAD && base + elapsed + max_lag >= target => {
+                match (elapsed + period / 2).checked_div(period) {
+                    None => base + elapsed,
+                    // One frame per period, and never closer to PCR than the minimum lead.
+                    Some(frames) => (base + frames * period)
+                        .max(self.last_pts.map_or(0, |prev| prev + period))
+                        .max(pcr + MIN_PTS_LEAD_90K),
+                }
+            }
             _ => {
                 self.anchor = valid.then_some((raw_ns, target));
                 target
@@ -364,6 +424,7 @@ async fn run_cast_session(
     let rtsp_port = rtsp_server.local_addr().port();
     rtsp_server.set_sink_latency_mode(config.sink_latency_mode.wfd_value());
     let playout_offset_90k = config.playout_offset_90k();
+    let experiments = LatencyExperiments::from_env(session_id);
     info!(
         "[session={}] Latency: PTS leads PCR by {} ms; MS-WFDPE sink latency request={:?}",
         session_id,
@@ -455,6 +516,25 @@ async fn run_cast_session(
     config.video.width = neg_w;
     config.video.height = neg_h;
     config.video.fps = neg_fps;
+    // Run the Extend virtual monitor at the primary panel's refresh rate (see
+    // `VideoEncodeConfig::virtual_capture_hz`).
+    if config.video.virtual_capture_hz == 0 {
+        config.video.virtual_capture_hz = DisplayManager::list_monitors()
+            .await
+            .ok()
+            .and_then(|mons| {
+                mons.iter()
+                    .filter(|m| !m.is_virtual)
+                    .max_by_key(|m| m.is_primary)
+                    .map(|m| m.refresh_hz.round() as u32)
+            })
+            .unwrap_or(neg_fps)
+            .clamp(neg_fps, 240);
+        info!(
+            "[session={}] Extend virtual monitor refresh: {} Hz (stream {} fps)",
+            session_id, config.video.virtual_capture_hz, neg_fps
+        );
+    }
     if let DisplayMode::Extend {
         ref mut width,
         ref mut height,
@@ -629,8 +709,10 @@ async fn run_cast_session(
     let pump_thread = std::thread::Builder::new()
         .name("corpeti-rtp-pump".into())
         .spawn(move || {
-            let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, Some(neg_audio_codec));
+            let mux_audio = (!experiments.video_only).then_some(neg_audio_codec);
+            let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, mux_audio);
             muxer.set_target_fps(neg_fps);
+            muxer.set_bounded_video_pes(!experiments.unbounded_video_pes);
             let mut ts_buf = Vec::with_capacity(256 * 1024);
             let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
             let mut pcr_ts_buf = Vec::with_capacity(1024);
@@ -640,7 +722,7 @@ async fn run_cast_session(
             // playout delay; a timestamp-honouring sink adds exactly this to glass-to-glass.
             let session_epoch = Instant::now();
             let mut audio_pts_cursor: Option<u64> = None;
-            let mut src_clock = SourceClockMapper::default();
+            let mut src_clock = SourceClockMapper::with_frame_rate(neg_fps);
 
             let now_90k = || -> u64 {
                 (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
@@ -650,7 +732,11 @@ async fn run_cast_session(
             // PipeWire quanta + window-drag/mode-switch jitter spikes without crackling) while
             // video stays at the ultra-low 20 ms playout offset (30 ms A/V delta is imperceptible).
             const MIN_AUDIO_PLAYOUT_90K: u64 = 4_500; // 50 ms
-            let audio_offset_90k = playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K);
+            let audio_offset_90k = match experiments.audio_lead_ms {
+                Some(ms) => playout_offset_90k.max(ms as u64 * 90),
+                None => playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K),
+            };
+            let video_only = experiments.video_only;
 
             let drain_audio = |muxer: &mut MpegTsMuxer,
                                rtp: &mut RtpPacerSender,
@@ -659,7 +745,7 @@ async fn run_cast_session(
                                mute_audio: bool|
              -> Result<()> {
                 while let Ok(aframe) = a_rx.try_recv() {
-                    if mute_audio {
+                    if mute_audio || video_only {
                         continue;
                     }
                     let pcr = now_90k();
@@ -691,7 +777,7 @@ async fn run_cast_session(
                 // Accept seamless live display-mode hot-swap (Extend <-> Mirror <-> Window) with zero disconnect!
                 while let Ok(new_v_rx) = v_swap_rx.try_recv() {
                     v_rx = new_v_rx;
-                    src_clock = SourceClockMapper::default();
+                    src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                     pump_await_idr.store(true, Ordering::Release);
                     info!("[session={}] RTP pump swapped live video source -> awaiting clean IDR", session_id);
                 }
@@ -798,6 +884,9 @@ async fn run_cast_session(
                             *pump_err_w.lock() = Some(format!("RTP video send error: {:#}", e));
                             break;
                         }
+                        if let Some(at) = vframe.captured_at {
+                            pump_metrics.record_source_latency(at.elapsed().as_micros() as u64);
+                        }
                         if !pump_first_sent.load(Ordering::Relaxed) {
                             pump_first_sent.store(true, Ordering::Release);
                         }
@@ -807,7 +896,7 @@ async fn run_cast_session(
                         // If a live display-mode swap is in flight, accept the new receiver instead of exiting!
                         if let Ok(new_v_rx) = v_swap_rx.try_recv() {
                             v_rx = new_v_rx;
-                            src_clock = SourceClockMapper::default();
+                            src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                             pump_await_idr.store(true, Ordering::Release);
                             continue;
                         }
@@ -953,8 +1042,11 @@ async fn run_cast_session(
                         let a_ch_d = a_ch_drops.load(Ordering::Relaxed);
                         let a_pts_d = metrics.audio_pts_drops.load(Ordering::Relaxed);
                         let a_pts_j = metrics.audio_pts_reanchors.load(Ordering::Relaxed);
+                        let src_lat = metrics
+                            .take_source_latency_ms()
+                            .map_or_else(|| "n/a".to_string(), |(avg, max)| format!("{avg:.1}/{max:.1}ms"));
                         info!(
-                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms bitrate={:.1}Mbps audio={:.0}/{:.0}kbps(cd={} pd={} pj={}) m13={} eagain={}",
+                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms cap->send={} bitrate={:.1}Mbps audio={:.0}/{:.0}kbps(cd={} pd={} pj={}) m13={} eagain={}",
                             session_id,
                             snap.memory_path,
                             snap.video_fps,
@@ -964,6 +1056,7 @@ async fn run_cast_session(
                             snap.idr_recoveries,
                             snap.max_frame_gap_ms,
                             snap.queue_age_us as f64 / 1000.0,
+                            src_lat,
                             snap.video_bitrate_kbps / 1000.0,
                             a_in_kbps,
                             a_out_kbps,
@@ -1283,6 +1376,55 @@ mod tests {
         // Backwards timestamp discontinuity must re-anchor cleanly without wrap/stall
         let p2 = m.map_video_pts(500_000_000, 95_000, 7_200);
         assert_eq!(p2, 102_200);
+    }
+
+    #[test]
+    fn jittery_arrivals_get_whole_frame_period_spacing_and_keep_their_lead() {
+        // Captured gaps as seen from a 180 Hz panel (one vsync late, then on time),
+        // plus a 1-4 ms wobble in how long each frame takes to reach the pump.
+        let gaps_ms = [16.7, 22.2, 11.1, 16.7, 16.7, 17.1, 16.3, 22.2, 11.1, 27.8, 16.7, 22.2, 16.7, 11.1, 16.7];
+        // At the 6 ms floor there is no room to stay on the grid: lead wins there.
+        let min_offset = corpeti_core::MIN_PLAYOUT_DELAY_MS as u64 * 90;
+        for offset in [min_offset, 1_800, 3_600, 7_200] {
+            let mut clock = SourceClockMapper::with_frame_rate(60);
+            let mut src_ns = 1_000_000_000u64;
+            let mut prev: Option<u64> = None;
+            for round in 0..20 {
+                for (i, gap) in gaps_ms.iter().enumerate() {
+                    src_ns += (gap * 1_000_000.0) as u64;
+                    let delay_90k = 90 * (1 + ((i + round) * 7) % 4) as u64;
+                    let pcr = 90_000 + (src_ns - 1_000_000_000) * 90 / 1_000_000 + delay_90k;
+                    let pts = clock.map_video_pts(src_ns, pcr, offset);
+                    assert!(pts >= pcr + MIN_PTS_LEAD_90K, "offset {offset}: lead {}", pts as i64 - pcr as i64);
+                    assert!(pts <= pcr + offset + 1_500, "offset {offset}: {} ticks past the target", pts - pcr - offset);
+                    if let Some(p) = prev {
+                        assert!(pts > p);
+                        if offset > min_offset {
+                            assert!((pts - p).is_multiple_of(1_500), "offset {offset}: gap {} ticks", pts - p);
+                        }
+                    }
+                    prev = Some(pts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_anchor_frame_does_not_add_its_delay_to_later_frames() {
+        let mut m = SourceClockMapper::default();
+        // The first frame (an IDR) reached the pump 12 ms after capture...
+        let first = m.map_video_pts(1_000_000_000, 90_000 + 1_080, 1_800);
+        assert_eq!(first, 90_000 + 1_080 + 1_800);
+        // ...later frames take 2 ms. Their lead must return to the offset,
+        // not stay 10 ms ahead of it.
+        let mut pts = 0;
+        for i in 1..10u64 {
+            let src = 1_000_000_000 + i * 16_666_667;
+            let pcr = 90_000 + i * 1_500 + 180;
+            pts = m.map_video_pts(src, pcr, 1_800);
+            assert!(pts <= pcr + 1_800 + 180, "frame {i} leads pcr by {}", pts - pcr);
+        }
+        assert!(pts >= 90_000 + 9 * 1_500 + 180 + 1_800 - 1);
     }
 
     #[test]

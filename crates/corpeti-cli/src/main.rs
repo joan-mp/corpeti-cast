@@ -136,7 +136,7 @@ enum Commands {
         /// Run in foreground standalone mode (without needing corpeti-castd)
         #[arg(long)]
         standalone: bool,
-        /// How far video/audio PTS leads the PCR, in ms (30–500). Lower = less TV-side delay,
+        /// How far video/audio PTS leads the PCR, in ms (6–500). Lower = less TV-side delay,
         /// but frames that arrive after their PTS may be dropped by the TV.
         #[arg(long, default_value_t = corpeti_core::DEFAULT_PLAYOUT_DELAY_MS)]
         playout_ms: u32,
