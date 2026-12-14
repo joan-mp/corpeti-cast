@@ -340,14 +340,12 @@ impl SourceClockMapper {
         let period = self.period_90k;
         let pts = match candidate {
             Some((base, elapsed)) if base + elapsed <= target + MAX_AHEAD && base + elapsed + max_lag >= target => {
-                if period == 0 {
-                    base + elapsed
-                } else {
-                    let snapped = base + (elapsed + period / 2) / period * period;
+                match (elapsed + period / 2).checked_div(period) {
+                    None => base + elapsed,
                     // One frame per period, and never closer to PCR than the minimum lead.
-                    snapped
+                    Some(frames) => (base + frames * period)
                         .max(self.last_pts.map_or(0, |prev| prev + period))
-                        .max(pcr + MIN_PTS_LEAD_90K)
+                        .max(pcr + MIN_PTS_LEAD_90K),
                 }
             }
             _ => {
@@ -1383,7 +1381,7 @@ mod tests {
                     if let Some(p) = prev {
                         assert!(pts > p);
                         if offset > min_offset {
-                            assert!((pts - p) % 1_500 == 0, "offset {offset}: gap {} ticks", pts - p);
+                            assert!((pts - p).is_multiple_of(1_500), "offset {offset}: gap {} ticks", pts - p);
                         }
                     }
                     prev = Some(pts);
