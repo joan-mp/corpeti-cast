@@ -57,6 +57,8 @@ pub struct MpegTsMuxer {
     pmt_version: u8,
     last_pmt_avc_sig: Option<(u8, u8, u8)>,
     lpcm_frame_counter: u8,
+    /// Write the real `PES_packet_length` on video PES packets that fit in 16 bits.
+    bounded_video_pes: bool,
     /// Pre-allocated PES assembly buffer (zero allocation on hot path!).
     pes_buf: Vec<u8>,
 }
@@ -81,8 +83,18 @@ impl MpegTsMuxer {
             pmt_version: 0,
             last_pmt_avc_sig: None,
             lpcm_frame_counter: 0,
+            bounded_video_pes: true,
             pes_buf: Vec::with_capacity(512 * 1024),
         }
+    }
+
+    /// With an unbounded (`0`) video `PES_packet_length`, a demuxer only knows an access unit is
+    /// complete when the next PES starts, holding every frame back by one frame interval
+    /// (GStreamer `tsdemux`, used by webOS, behaves this way). A bounded length lets it emit the
+    /// frame as soon as its last TS packet arrives. Frames too large for 16 bits (big IDRs)
+    /// stay unbounded, as ISO/IEC 13818-1 allows for video. Enabled by default.
+    pub fn set_bounded_video_pes(&mut self, bounded: bool) {
+        self.bounded_video_pes = bounded;
     }
 
     pub fn set_audio_codec(&mut self, audio_codec: Option<AudioCodec>) {
@@ -185,6 +197,10 @@ impl MpegTsMuxer {
             self.pes_buf.extend_from_slice(normalized);
             info
         };
+
+        if self.bounded_video_pes {
+            set_pes_packet_length(&mut self.pes_buf);
+        }
 
         // Emit PAT + PMT on every IDR and at least every 100 ms (9000 ticks)
         let need_psi = info.is_idr
@@ -474,6 +490,13 @@ fn emit_psi_packet(pid: u16, section: &[u8], cc: &mut u8, out: &mut Vec<u8>) {
     pkt[4] = 0x00; // pointer_field = 0
     pkt[5..5 + section.len()].copy_from_slice(section);
     out.extend_from_slice(&pkt);
+}
+
+/// Writes `PES_packet_length` (bytes after the length field) when it fits; otherwise leaves 0.
+fn set_pes_packet_length(pes: &mut [u8]) {
+    let len = pes.len().saturating_sub(6);
+    let field = if len <= u16::MAX as usize { len as u16 } else { 0 };
+    pes[4..6].copy_from_slice(&field.to_be_bytes());
 }
 
 fn packetize_pes(pid: u16, pes: &[u8], random_access: bool, cc: &mut u8, out: &mut Vec<u8>) {
