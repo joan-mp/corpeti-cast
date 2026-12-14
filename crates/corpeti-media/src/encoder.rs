@@ -571,7 +571,7 @@ fn prime_mutter_virtual_crtc<F: FnOnce()>(
 ) -> Result<()> {
     let w = config.width;
     let h = config.height;
-    let fps = config.fps.max(1);
+    let fps = virtual_capture_hz(config.fps.max(1));
     let prime_desc = format!(
         "pipewiresrc name=primepw path={node_id} client-name=corpeti-prime do-timestamp=true provide-clock=false min-buffers=6 keepalive-time=100 ! \
          video/x-raw(memory:DMABuf),width={w},height={h},max-framerate={fps}/1 ! \
@@ -765,6 +765,16 @@ impl FrameLimiter {
 /// used to report capture-to-send latency per encoded frame.
 type ArrivalLog = Arc<parking_lot::Mutex<std::collections::VecDeque<(u64, Instant)>>>;
 
+/// Rate requested from Mutter's virtual monitor. `CORPETI_VIRTUAL_HZ` (e.g. 120)
+/// renders it faster than the stream so the limiter picks a fresher frame
+/// (about half a frame younger on average), at the cost of GPU time.
+fn virtual_capture_hz(fps: u32) -> u32 {
+    std::env::var("CORPETI_VIRTUAL_HZ")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(fps, |hz| hz.clamp(fps, 240))
+}
+
 /// `CORPETI_VIDEORATE=1` restores the previous `videorate` rate conversion.
 fn use_videorate() -> bool {
     std::env::var("CORPETI_VIDEORATE").is_ok_and(|v| v.trim() == "1")
@@ -854,7 +864,8 @@ fn pipewire_source(
     if is_virtual {
         // RecordVirtual needs size/max rate upstream. Its actual stream is
         // variable (framerate=0/1), just like RecordMonitor on a physical panel.
-        caps.push_str(&format!(",width={},height={},max-framerate={fps}/1", cfg.width, cfg.height));
+        let hz = virtual_capture_hz(fps);
+        caps.push_str(&format!(",width={},height={},max-framerate={hz}/1", cfg.width, cfg.height));
     }
     // Feed videorate's one-buffer lookahead even when GNOME reports no damage.
     let keepalive_ms = 1_000u32.div_ceil(fps);

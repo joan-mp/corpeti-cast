@@ -280,9 +280,10 @@ impl SinkLatencyMode {
 /// With 2 ms max IDR pacing, 5 ms LPCM audio chunks, and SPS DPB=1, 20 ms
 /// cuts 60 ms off the old 80 ms buffer while staying glitch-free on 5/6 GHz Wi-Fi.
 pub const DEFAULT_PLAYOUT_DELAY_MS: u32 = 20;
-/// The pacer spends at most 2 ms sending an IDR after its PCR stamp, and the
-/// sender keeps every PTS at least 5 ms ahead of PCR. 10 ms is the minimum safe floor.
-pub const MIN_PLAYOUT_DELAY_MS: u32 = 10;
+/// The pacer spends at most 3.5 ms sending an IDR after its PCR stamp, and the
+/// sender keeps every PTS at least 5 ms ahead of PCR; 6 ms leaves 1 ms for jitter.
+/// Below ~10 ms only helps on sinks that present exactly at PTS (test with the TV).
+pub const MIN_PLAYOUT_DELAY_MS: u32 = 6;
 pub const MAX_PLAYOUT_DELAY_MS: u32 = 500;
 
 fn default_playout_delay_ms() -> u32 {
@@ -302,7 +303,7 @@ pub struct CastSessionConfig {
     pub wps_pin: Option<String>,
     /// Use synthetic test video/audio source instead of live desktop capture (for testing/bench).
     pub synthetic_source: bool,
-    /// PTS lead over PCR (ms), clamped to MIN/MAX_PLAYOUT_DELAY_MS (30–500).
+    /// PTS lead over PCR (ms), clamped to MIN/MAX_PLAYOUT_DELAY_MS (6–500).
     #[serde(default = "default_playout_delay_ms")]
     pub playout_delay_ms: u32,
     /// MS-WFDPE sink latency mode requested after M4.

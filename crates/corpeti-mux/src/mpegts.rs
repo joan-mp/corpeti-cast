@@ -188,7 +188,7 @@ impl MpegTsMuxer {
                 0x01,
                 PES_STREAM_ID_VIDEO,
                 0x00,
-                0x00, // PES_packet_length = 0 (unbounded video PES)
+                0x00, // PES_packet_length: set below when it fits (see set_bounded_video_pes)
                 0x80, // '10' marker
                 0x80, // PTS_DTS_flags = '10' (PTS only, B-frames=0 => DTS == PTS)
                 0x05, // PES_header_data_length = 5 bytes

@@ -252,6 +252,40 @@ fn apply_latency_env_overrides(session_id: u64, config: &mut CastSessionConfig) 
     }
 }
 
+/// TV-side latency experiments, read from the daemon environment at cast start
+/// so they can be A/B tested on a real TV by restarting only the daemon.
+#[derive(Debug, Default, Clone, Copy)]
+struct LatencyExperiments {
+    /// `CORPETI_AUDIO=off`: send no audio stream (video PID only in the PMT).
+    /// Tests whether the sink slaves video to its own audio output delay.
+    video_only: bool,
+    /// `CORPETI_AUDIO_LEAD_MS`: audio PTS lead over PCR (default 50 ms).
+    audio_lead_ms: Option<u32>,
+    /// `CORPETI_PES_UNBOUNDED=1`: previous unbounded video PES length.
+    unbounded_video_pes: bool,
+}
+
+impl LatencyExperiments {
+    fn from_env(session_id: u64) -> Self {
+        let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase());
+        let exp = Self {
+            video_only: var("CORPETI_AUDIO").is_some_and(|v| matches!(v.as_str(), "off" | "0" | "none")),
+            audio_lead_ms: var("CORPETI_AUDIO_LEAD_MS")
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|ms| ms.clamp(config_min_playout_ms(), 500)),
+            unbounded_video_pes: var("CORPETI_PES_UNBOUNDED").is_some_and(|v| v == "1"),
+        };
+        if exp.video_only || exp.audio_lead_ms.is_some() || exp.unbounded_video_pes {
+            info!("[session={}] Latency experiments active: {:?}", session_id, exp);
+        }
+        exp
+    }
+}
+
+fn config_min_playout_ms() -> u32 {
+    corpeti_core::config::MIN_PLAYOUT_DELAY_MS
+}
+
 /// The pacer finishes an IDR within 2 ms after its PCR stamp. Every PTS must
 /// lead its PCR by at least 5 ms (450 ticks) so the sink never receives data
 /// after its own presentation time even at 15–20 ms playout delay.
@@ -370,6 +404,7 @@ async fn run_cast_session(
     let rtsp_port = rtsp_server.local_addr().port();
     rtsp_server.set_sink_latency_mode(config.sink_latency_mode.wfd_value());
     let playout_offset_90k = config.playout_offset_90k();
+    let experiments = LatencyExperiments::from_env(session_id);
     info!(
         "[session={}] Latency: PTS leads PCR by {} ms; MS-WFDPE sink latency request={:?}",
         session_id,
@@ -635,8 +670,10 @@ async fn run_cast_session(
     let pump_thread = std::thread::Builder::new()
         .name("corpeti-rtp-pump".into())
         .spawn(move || {
-            let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, Some(neg_audio_codec));
+            let mux_audio = (!experiments.video_only).then_some(neg_audio_codec);
+            let mut muxer = MpegTsMuxer::new_with_video_codec(video_is_hevc, mux_audio);
             muxer.set_target_fps(neg_fps);
+            muxer.set_bounded_video_pes(!experiments.unbounded_video_pes);
             let mut ts_buf = Vec::with_capacity(256 * 1024);
             let mut audio_ts_buf = Vec::with_capacity(8 * 1024);
             let mut pcr_ts_buf = Vec::with_capacity(1024);
@@ -656,7 +693,11 @@ async fn run_cast_session(
             // PipeWire quanta + window-drag/mode-switch jitter spikes without crackling) while
             // video stays at the ultra-low 20 ms playout offset (30 ms A/V delta is imperceptible).
             const MIN_AUDIO_PLAYOUT_90K: u64 = 4_500; // 50 ms
-            let audio_offset_90k = playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K);
+            let audio_offset_90k = match experiments.audio_lead_ms {
+                Some(ms) => playout_offset_90k.max(ms as u64 * 90),
+                None => playout_offset_90k.max(MIN_AUDIO_PLAYOUT_90K),
+            };
+            let video_only = experiments.video_only;
 
             let drain_audio = |muxer: &mut MpegTsMuxer,
                                rtp: &mut RtpPacerSender,
@@ -665,7 +706,7 @@ async fn run_cast_session(
                                mute_audio: bool|
              -> Result<()> {
                 while let Ok(aframe) = a_rx.try_recv() {
-                    if mute_audio {
+                    if mute_audio || video_only {
                         continue;
                     }
                     let pcr = now_90k();
