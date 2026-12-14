@@ -303,9 +303,19 @@ struct SourceClockMapper {
     anchor: Option<(u64, u64)>,
     last_src_ns: Option<u64>,
     last_pts: Option<u64>,
+    /// Frame period in 90 kHz ticks; 0 keeps raw capture spacing.
+    period_90k: u64,
 }
 
 impl SourceClockMapper {
+    /// Frames are admitted on arrival, so capture spacing carries compositor
+    /// jitter (a frame one 180 Hz vsync late, the next one on time). A sink that
+    /// presents at PTS on a 60 Hz panel could then land two frames in one vsync
+    /// and drop one. Spacing is snapped to whole frame periods instead.
+    fn with_frame_rate(fps: u32) -> Self {
+        Self { period_90k: 90_000 / fps.clamp(1, 240) as u64, ..Self::default() }
+    }
+
     fn map_video_pts(&mut self, raw_ns: u64, pcr: u64, offset: u64) -> u64 {
         // Frames that took longer than the anchor to reach the pump may trail
         // the target (bounded by MIN_PTS_LEAD_90K). A frame that arrives
@@ -319,15 +329,27 @@ impl SourceClockMapper {
         let valid = raw_ns != GST_CLOCK_TIME_NONE;
         let candidate = match (self.anchor, self.last_src_ns) {
             (Some((base_ns, base_pts)), Some(prev)) if valid && raw_ns > prev => {
-                let elapsed = (raw_ns - base_ns) as u128 * 90_000 / 1_000_000_000;
-                Some(base_pts + elapsed as u64)
+                let elapsed = ((raw_ns - base_ns) as u128 * 90_000 / 1_000_000_000) as u64;
+                Some((base_pts, elapsed))
             }
             _ => None,
         };
         // Late source spacing may trail the target only while PTS still leads PCR.
+        // Re-anchoring is decided on the unsnapped time, so snapping cannot trigger it.
         let max_lag = max_lag_below_target(offset, MAX_SKEW);
+        let period = self.period_90k;
         let pts = match candidate {
-            Some(pts) if pts <= target + MAX_AHEAD && pts + max_lag >= target => pts,
+            Some((base, elapsed)) if base + elapsed <= target + MAX_AHEAD && base + elapsed + max_lag >= target => {
+                if period == 0 {
+                    base + elapsed
+                } else {
+                    let snapped = base + (elapsed + period / 2) / period * period;
+                    // One frame per period, and never closer to PCR than the minimum lead.
+                    snapped
+                        .max(self.last_pts.map_or(0, |prev| prev + period))
+                        .max(pcr + MIN_PTS_LEAD_90K)
+                }
+            }
             _ => {
                 self.anchor = valid.then_some((raw_ns, target));
                 target
@@ -683,7 +705,7 @@ async fn run_cast_session(
             // playout delay; a timestamp-honouring sink adds exactly this to glass-to-glass.
             let session_epoch = Instant::now();
             let mut audio_pts_cursor: Option<u64> = None;
-            let mut src_clock = SourceClockMapper::default();
+            let mut src_clock = SourceClockMapper::with_frame_rate(neg_fps);
 
             let now_90k = || -> u64 {
                 (session_epoch.elapsed().as_nanos() * 90_000 / 1_000_000_000) as u64 + 90_000
@@ -738,7 +760,7 @@ async fn run_cast_session(
                 // Accept seamless live display-mode hot-swap (Extend <-> Mirror <-> Window) with zero disconnect!
                 while let Ok(new_v_rx) = v_swap_rx.try_recv() {
                     v_rx = new_v_rx;
-                    src_clock = SourceClockMapper::default();
+                    src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                     pump_await_idr.store(true, Ordering::Release);
                     info!("[session={}] RTP pump swapped live video source -> awaiting clean IDR", session_id);
                 }
@@ -857,7 +879,7 @@ async fn run_cast_session(
                         // If a live display-mode swap is in flight, accept the new receiver instead of exiting!
                         if let Ok(new_v_rx) = v_swap_rx.try_recv() {
                             v_rx = new_v_rx;
-                            src_clock = SourceClockMapper::default();
+                            src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                             pump_await_idr.store(true, Ordering::Release);
                             continue;
                         }
@@ -1337,6 +1359,37 @@ mod tests {
         // Backwards timestamp discontinuity must re-anchor cleanly without wrap/stall
         let p2 = m.map_video_pts(500_000_000, 95_000, 7_200);
         assert_eq!(p2, 102_200);
+    }
+
+    #[test]
+    fn jittery_arrivals_get_whole_frame_period_spacing_and_keep_their_lead() {
+        // Captured gaps as seen from a 180 Hz panel (one vsync late, then on time),
+        // plus a 1-4 ms wobble in how long each frame takes to reach the pump.
+        let gaps_ms = [16.7, 22.2, 11.1, 16.7, 16.7, 17.1, 16.3, 22.2, 11.1, 27.8, 16.7, 22.2, 16.7, 11.1, 16.7];
+        // At the 6 ms floor there is no room to stay on the grid: lead wins there.
+        let min_offset = corpeti_core::MIN_PLAYOUT_DELAY_MS as u64 * 90;
+        for offset in [min_offset, 1_800, 3_600, 7_200] {
+            let mut clock = SourceClockMapper::with_frame_rate(60);
+            let mut src_ns = 1_000_000_000u64;
+            let mut prev: Option<u64> = None;
+            for round in 0..20 {
+                for (i, gap) in gaps_ms.iter().enumerate() {
+                    src_ns += (gap * 1_000_000.0) as u64;
+                    let delay_90k = 90 * (1 + ((i + round) * 7) % 4) as u64;
+                    let pcr = 90_000 + (src_ns - 1_000_000_000) * 90 / 1_000_000 + delay_90k;
+                    let pts = clock.map_video_pts(src_ns, pcr, offset);
+                    assert!(pts >= pcr + MIN_PTS_LEAD_90K, "offset {offset}: lead {}", pts as i64 - pcr as i64);
+                    assert!(pts <= pcr + offset + 1_500, "offset {offset}: {} ticks past the target", pts - pcr - offset);
+                    if let Some(p) = prev {
+                        assert!(pts > p);
+                        if offset > min_offset {
+                            assert!((pts - p) % 1_500 == 0, "offset {offset}: gap {} ticks", pts - p);
+                        }
+                    }
+                    prev = Some(pts);
+                }
+            }
+        }
     }
 
     #[test]

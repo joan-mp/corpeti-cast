@@ -1099,6 +1099,8 @@ mod tests {
                 assert!(src.contains("capsfilter name=vlimit caps=\"video/x-raw"));
                 assert!(src.contains("\" ! queue leaky=downstream"));
                 assert_eq!(src.contains("memory:DMABuf"), dmabuf);
+                // The quoted caps (e.g. the SysMem `{BGRx,...}` list) must still parse.
+                GstDyn::global().unwrap().parse_launch(&format!("{src} ! fakesink")).unwrap();
             }
         }
     }
