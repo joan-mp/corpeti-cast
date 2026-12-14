@@ -273,8 +273,14 @@ struct SourceClockMapper {
 
 impl SourceClockMapper {
     fn map_video_pts(&mut self, raw_ns: u64, pcr: u64, offset: u64) -> u64 {
-        // Allow scheduling jitter, but never schedule a backlog of old frames.
+        // Frames that took longer than the anchor to reach the pump may trail
+        // the target (bounded by MIN_PTS_LEAD_90K). A frame that arrives
+        // faster than the anchor re-anchors down at once: otherwise one slow
+        // anchor frame (the first IDR, say) adds its extra delay to every
+        // later frame. The anchor converges on the fastest path, so the lead
+        // is `offset` for that path and shrinks only for slower frames.
         const MAX_SKEW: u64 = 1_800; // 20 ms at 90 kHz
+        const MAX_AHEAD: u64 = 180; // 2 ms of scheduling jitter
         let target = pcr + offset;
         let valid = raw_ns != GST_CLOCK_TIME_NONE;
         let candidate = match (self.anchor, self.last_src_ns) {
@@ -287,7 +293,7 @@ impl SourceClockMapper {
         // Late source spacing may trail the target only while PTS still leads PCR.
         let max_lag = max_lag_below_target(offset, MAX_SKEW);
         let pts = match candidate {
-            Some(pts) if pts <= target + MAX_SKEW && pts + max_lag >= target => pts,
+            Some(pts) if pts <= target + MAX_AHEAD && pts + max_lag >= target => pts,
             _ => {
                 self.anchor = valid.then_some((raw_ns, target));
                 target
@@ -1283,6 +1289,24 @@ mod tests {
         // Backwards timestamp discontinuity must re-anchor cleanly without wrap/stall
         let p2 = m.map_video_pts(500_000_000, 95_000, 7_200);
         assert_eq!(p2, 102_200);
+    }
+
+    #[test]
+    fn a_slow_anchor_frame_does_not_add_its_delay_to_later_frames() {
+        let mut m = SourceClockMapper::default();
+        // The first frame (an IDR) reached the pump 12 ms after capture...
+        let first = m.map_video_pts(1_000_000_000, 90_000 + 1_080, 1_800);
+        assert_eq!(first, 90_000 + 1_080 + 1_800);
+        // ...later frames take 2 ms. Their lead must return to the offset,
+        // not stay 10 ms ahead of it.
+        let mut pts = 0;
+        for i in 1..10u64 {
+            let src = 1_000_000_000 + i * 16_666_667;
+            let pcr = 90_000 + i * 1_500 + 180;
+            pts = m.map_video_pts(src, pcr, 1_800);
+            assert!(pts <= pcr + 1_800 + 180, "frame {i} leads pcr by {}", pts - pcr);
+        }
+        assert!(pts >= 90_000 + 9 * 1_500 + 180 + 1_800 - 1);
     }
 
     #[test]
