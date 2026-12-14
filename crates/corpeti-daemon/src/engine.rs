@@ -516,6 +516,25 @@ async fn run_cast_session(
     config.video.width = neg_w;
     config.video.height = neg_h;
     config.video.fps = neg_fps;
+    // Run the Extend virtual monitor at the primary panel's refresh rate (see
+    // `VideoEncodeConfig::virtual_capture_hz`).
+    if config.video.virtual_capture_hz == 0 {
+        config.video.virtual_capture_hz = DisplayManager::list_monitors()
+            .await
+            .ok()
+            .and_then(|mons| {
+                mons.iter()
+                    .filter(|m| !m.is_virtual)
+                    .max_by_key(|m| m.is_primary)
+                    .map(|m| m.refresh_hz.round() as u32)
+            })
+            .unwrap_or(neg_fps)
+            .clamp(neg_fps, 240);
+        info!(
+            "[session={}] Extend virtual monitor refresh: {} Hz (stream {} fps)",
+            session_id, config.video.virtual_capture_hz, neg_fps
+        );
+    }
     if let DisplayMode::Extend {
         ref mut width,
         ref mut height,

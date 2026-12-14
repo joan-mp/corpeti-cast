@@ -20,6 +20,7 @@ TV: its network buffer, the PTS lead below, decoding and picture processing.
 |---|---|---|
 | Video PES packets carry their real length. GStreamer `tsdemux` (verified by a test) then hands each frame to the decoder when its last packet arrives instead of when the next frame starts. Whether the LG's demuxer behaves the same is what row 6 tests. Frames over 64 KB (every IDR, about 2.5% of frames at 18 Mbps) stay unbounded | one frame interval if the TV behaves like `tsdemux`: 16.7 ms at 60 fps, more on an idle desktop | on (`CORPETI_PES_UNBOUNDED=1` reverts) |
 | Frames are rate-limited on arrival instead of by `videorate`, which held each frame until the next one arrived. PTS spacing is snapped to whole frame periods, so the TV still sees a regular 60 fps grid (Mirror with motion: 7/671 gaps off-grid, `videorate` 9/660) | ~6 ms Mirror, up to 17 ms Extend | on (`CORPETI_VIDEORATE=1` reverts the limiter) |
+| The Extend virtual monitor runs at the primary panel's refresh rate (180 Hz here) instead of the stream's 60 Hz, so app redraws and compositor paints on it wait ~5.5 ms instead of ~16.7 ms. The stream stays 60 fps | LG TV, Extend: 120–130 → 85–100 ms | on (`CORPETI_VIRTUAL_HZ=60` reverts) |
 | The PTS mapper no longer lets a slow anchor frame (e.g. the first IDR) keep every later frame up to 20 ms ahead of the configured lead | 0–20 ms, varies per session | on |
 
 ## A/B experiments (one variable at a time)
@@ -41,11 +42,11 @@ window (Extend). Take at least 5 readings per row.
 | # | Variable | What it tells us |
 |---|---|---|
 | 0 | none | new baseline (compare with the old 90–110 ms Mirror / 120–140 ms Extend) |
-| 1 | `CORPETI_PLAYOUT_MS=10` | does the TV honour PTS? |
+| 1 | `CORPETI_PLAYOUT_MS=10` | does the TV honour PTS? (LG GX: no gain in Mirror, Extend got 70 ms *worse*; keep 20) |
 | 2 | `CORPETI_PLAYOUT_MS=60` | if this adds ~40 ms over row 1, the TV presents at PTS and `=6` is worth a try; if nothing changes, the TV ignores PTS and the lead does not matter |
 | 3 | `CORPETI_AUDIO=off` | video-only stream (no sound on the TV). If much faster, the TV delays video to match its own audio output |
 | 4 | `CORPETI_AUDIO_LEAD_MS=20` | audio PTS lead equal to the video lead (default 50 ms). Listen for crackles |
-| 5 | `CORPETI_VIRTUAL_HZ=120` | Extend only: renders the virtual monitor at 120 Hz, so each sent frame is fresher |
+| 5 | `CORPETI_VIRTUAL_HZ=60` | Extend only: old 60 Hz virtual monitor (now defaults to the primary panel's rate) |
 | 6 | `CORPETI_PES_UNBOUNDED=1` | old PES layout; should be ~17 ms slower if the TV's demuxer behaves like `tsdemux` |
 | 7 | `CORPETI_VIDEORATE=1` | old `videorate` path. Use it if row 0 stutters or judders, to see whether the limiter is the cause |
 

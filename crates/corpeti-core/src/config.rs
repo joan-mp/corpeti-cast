@@ -200,6 +200,11 @@ pub struct VideoEncodeConfig {
     /// Keep source aspect ratio with black letterbox/pillarbox bars instead of stretching (default: true).
     #[serde(default = "default_true")]
     pub preserve_aspect_ratio: bool,
+    /// Refresh rate requested for the Extend virtual monitor (0 = `fps`). The daemon sets it
+    /// to the primary panel's rate: on a 60 Hz virtual monitor every app redraw and compositor
+    /// paint waits up to 16.7 ms, which cost ~35 ms glass-to-glass on an LG TV against 180 Hz.
+    #[serde(default)]
+    pub virtual_capture_hz: u32,
 }
 
 impl VideoEncodeConfig {
@@ -225,6 +230,7 @@ impl VideoEncodeConfig {
             enable_qos_dscp: true,
             encoder_override: None,
             preserve_aspect_ratio: true,
+            virtual_capture_hz: 0,
         }
     }
 }

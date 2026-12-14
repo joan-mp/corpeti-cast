@@ -571,7 +571,7 @@ fn prime_mutter_virtual_crtc<F: FnOnce()>(
 ) -> Result<()> {
     let w = config.width;
     let h = config.height;
-    let fps = virtual_capture_hz(config.fps.max(1));
+    let fps = virtual_capture_hz(config);
     let prime_desc = format!(
         "pipewiresrc name=primepw path={node_id} client-name=corpeti-prime do-timestamp=true provide-clock=false min-buffers=6 keepalive-time=100 ! \
          video/x-raw(memory:DMABuf),width={w},height={h},max-framerate={fps}/1 ! \
@@ -765,14 +765,16 @@ impl FrameLimiter {
 /// used to report capture-to-send latency per encoded frame.
 type ArrivalLog = Arc<parking_lot::Mutex<std::collections::VecDeque<(u64, Instant)>>>;
 
-/// Rate requested from Mutter's virtual monitor. `CORPETI_VIRTUAL_HZ` (e.g. 120)
-/// renders it faster than the stream so the limiter picks a fresher frame
-/// (about half a frame younger on average), at the cost of GPU time.
-fn virtual_capture_hz(fps: u32) -> u32 {
+/// Rate requested from Mutter's virtual monitor (`VideoEncodeConfig::virtual_capture_hz`,
+/// overridden by `CORPETI_VIRTUAL_HZ`). Rendering it faster than the stream shortens every
+/// redraw/paint wait on that monitor; the limiter still sends `fps` frames per second.
+fn virtual_capture_hz(cfg: &VideoEncodeConfig) -> u32 {
+    let fps = cfg.fps.max(1);
     std::env::var("CORPETI_VIRTUAL_HZ")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(fps, |hz| hz.clamp(fps, 240))
+        .unwrap_or(cfg.virtual_capture_hz)
+        .clamp(fps, 240)
 }
 
 /// `CORPETI_VIDEORATE=1` restores the previous `videorate` rate conversion.
@@ -864,7 +866,7 @@ fn pipewire_source(
     if is_virtual {
         // RecordVirtual needs size/max rate upstream. Its actual stream is
         // variable (framerate=0/1), just like RecordMonitor on a physical panel.
-        let hz = virtual_capture_hz(fps);
+        let hz = virtual_capture_hz(cfg);
         caps.push_str(&format!(",width={},height={},max-framerate={hz}/1", cfg.width, cfg.height));
     }
     // Feed videorate's one-buffer lookahead even when GNOME reports no damage.
