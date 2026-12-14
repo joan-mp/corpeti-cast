@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.3.0
+Version:        0.3.1
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -66,6 +66,9 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Tue Dec 15 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.3.1-1
+- Android: a slow anchor frame (e.g. the first IDR) no longer delays every later video frame by up to 50 ms; PTS snapped to whole frame periods
+
 * Mon Dec 14 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.3.0-1
 - Lower glass-to-glass latency (LG GX: Mirror 90-110 -> 75-90 ms, Extend 120-140 -> 85-100 ms)
 - Bounded video PES_packet_length so receivers' demuxers release each frame immediately
