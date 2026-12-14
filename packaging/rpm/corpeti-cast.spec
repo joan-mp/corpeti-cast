@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.2.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -66,6 +66,13 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Mon Dec 14 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.3.0-1
+- Lower glass-to-glass latency (LG GX: Mirror 90-110 -> 75-90 ms, Extend 120-140 -> 85-100 ms)
+- Bounded video PES_packet_length so receivers' demuxers release each frame immediately
+- Arrival-time frame limiter replaces videorate (no one-frame hold); PTS snapped to whole frame periods
+- Extend virtual monitor runs at the primary panel's refresh rate (CORPETI_VIRTUAL_HZ overrides)
+- cap->send latency in the stats line; CORPETI_* A/B knobs documented in docs/LATENCY_TESTING.md
+
 * Mon Dec 14 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.2.1-1
 - Fixed Android Broadcom bcmdhd Wi-Fi tx_bad drops (removed WIFI_MODE_FULL_LOW_LATENCY, AC_BE QoS, 8-packet A-MPDU RTP batching)
 - Fixed official MS-MICE §2.2.7 TLV IDs and M5->M8 + STOP_PROJECTION teardown settle for instant LG TV reconnect
