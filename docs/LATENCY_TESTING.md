@@ -50,6 +50,22 @@ window (Extend). Take at least 5 readings per row.
 | 6 | `CORPETI_PES_UNBOUNDED=1` | old PES layout; should be ~17 ms slower if the TV's demuxer behaves like `tsdemux` |
 | 7 | `CORPETI_VIDEORATE=1` | old `videorate` path. Use it if row 0 stutters or judders, to see whether the limiter is the cause |
 
+## Results on an LG OLED65GX6LA (stopwatch photos, ±10 ms)
+
+| Build / settings | Mirror | Extend |
+|---|---|---|
+| before this branch | 90–110 | 120–140 |
+| branch, 60 Hz virtual monitor | 70–80 | 120–130 |
+| branch defaults (virtual monitor at 180 Hz) | 75–90 | 85–100 |
+| + `CORPETI_PLAYOUT_MS=10` | 80–90 | 160–190 |
+| + `CORPETI_AUDIO=off` (playout 20) | 80–100 | 80–100 |
+| + `CORPETI_AUDIO_LEAD_MS=20` | 75–85 | 90–100 |
+
+Budget at the defaults: ~10–12 ms capture→send, up to ~5 ms compositor, 20 ms
+PTS lead, ~2 ms Wi-Fi one way (3.5 ms ping RTT), which leaves ~45–55 ms
+of decoding and picture processing inside the TV. Lowering the PTS lead or
+dropping audio did not help on this TV.
+
 ## TV settings worth trying
 
 These are outside the caster's control. Some may not exist on the Screen Share input:
