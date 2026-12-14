@@ -804,6 +804,9 @@ async fn run_cast_session(
                             *pump_err_w.lock() = Some(format!("RTP video send error: {:#}", e));
                             break;
                         }
+                        if let Some(at) = vframe.captured_at {
+                            pump_metrics.record_source_latency(at.elapsed().as_micros() as u64);
+                        }
                         if !pump_first_sent.load(Ordering::Relaxed) {
                             pump_first_sent.store(true, Ordering::Release);
                         }
@@ -959,8 +962,11 @@ async fn run_cast_session(
                         let a_ch_d = a_ch_drops.load(Ordering::Relaxed);
                         let a_pts_d = metrics.audio_pts_drops.load(Ordering::Relaxed);
                         let a_pts_j = metrics.audio_pts_reanchors.load(Ordering::Relaxed);
+                        let src_lat = metrics
+                            .take_source_latency_ms()
+                            .map_or_else(|| "n/a".to_string(), |(avg, max)| format!("{avg:.1}/{max:.1}ms"));
                         info!(
-                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms bitrate={:.1}Mbps audio={:.0}/{:.0}kbps(cd={} pd={} pj={}) m13={} eagain={}",
+                            "[session={}] mem={} fps={:.1} fresh={:.1} repeat={} drop={} idr_rec={} gap_max={:.1}ms q_age={:.2}ms cap->send={} bitrate={:.1}Mbps audio={:.0}/{:.0}kbps(cd={} pd={} pj={}) m13={} eagain={}",
                             session_id,
                             snap.memory_path,
                             snap.video_fps,
@@ -970,6 +976,7 @@ async fn run_cast_session(
                             snap.idr_recoveries,
                             snap.max_frame_gap_ms,
                             snap.queue_age_us as f64 / 1000.0,
+                            src_lat,
                             snap.video_bitrate_kbps / 1000.0,
                             a_in_kbps,
                             a_out_kbps,
