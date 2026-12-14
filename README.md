@@ -179,7 +179,7 @@ systemctl --user set-environment CORPETI_PLAYOUT_MS=40 CORPETI_SINK_LATENCY=low
 systemctl --user restart corpeti-castd
 ```
 
-Each one-second log line reports `cap->send=avg/max`: the time from screen capture to the last RTP packet leaving the laptop. Anything above that in a glass-to-glass measurement is network and TV. See [docs/LATENCY_TESTING.md](docs/LATENCY_TESTING.md) for the TV A/B experiments (`CORPETI_AUDIO=off`, `CORPETI_AUDIO_LEAD_MS`, `CORPETI_VIRTUAL_HZ`, …).
+Each one-second log line reports `cap->send=avg/max`: the time from PipeWire handing over a captured frame to its last RTP packet leaving the laptop. Add the compositor's own render-to-capture time (up to one frame) and the rest of a glass-to-glass measurement is network and TV. See [docs/LATENCY_TESTING.md](docs/LATENCY_TESTING.md) for the TV A/B experiments (`CORPETI_AUDIO=off`, `CORPETI_AUDIO_LEAD_MS`, `CORPETI_VIRTUAL_HZ`, …).
 
 ### Local Sink Simulator & Benchmark
 Test end-to-end without a physical TV:

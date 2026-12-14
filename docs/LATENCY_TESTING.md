@@ -9,16 +9,17 @@ journalctl --user -u corpeti-castd -f | grep -o 'fps=[0-9.]*\|cap->send=[^ ]*'
 `cap->send=avg/max` runs from the moment PipeWire hands over a captured frame to
 the moment its last RTP packet is sent (scale, encode, mux, pacing). On a Radeon
 880M it is about 9–10 ms in Extend and 12 ms in Mirror (two GPU scaling passes
-from the 2560×1600 panel). Everything else in a glass-to-glass number is
-Wi-Fi and the TV: its network buffer, the PTS lead below, decoding and picture
-processing.
+from the 2560×1600 panel). It does not include the compositor's own time from
+drawing a frame to handing it to PipeWire (up to one 60 Hz frame on the Extend
+virtual monitor). Everything else in a glass-to-glass number is Wi-Fi and the
+TV: its network buffer, the PTS lead below, decoding and picture processing.
 
 ## What changed on `perf/latency-60ms`
 
 | Change | Saves | Default |
 |---|---|---|
-| Video PES packets carry their real length, so a demuxer (GStreamer `tsdemux`, which webOS builds on) hands each frame to the decoder when its last packet arrives instead of when the next frame starts | one frame interval: 16.7 ms at 60 fps, more on an idle desktop | on (`CORPETI_PES_UNBOUNDED=1` reverts) |
-| Frames are rate-limited on arrival instead of by `videorate`, which held each frame until the next one arrived | ~6 ms Mirror, up to 17 ms Extend | on (`CORPETI_VIDEORATE=1` reverts) |
+| Video PES packets carry their real length. GStreamer `tsdemux` (verified by a test) then hands each frame to the decoder when its last packet arrives instead of when the next frame starts. Whether the LG's demuxer behaves the same is what row 6 tests. Frames over 64 KB (every IDR, about 2.5% of frames at 18 Mbps) stay unbounded | one frame interval if the TV behaves like `tsdemux`: 16.7 ms at 60 fps, more on an idle desktop | on (`CORPETI_PES_UNBOUNDED=1` reverts) |
+| Frames are rate-limited on arrival instead of by `videorate`, which held each frame until the next one arrived. PTS spacing is snapped to whole frame periods, so the TV still sees a regular 60 fps grid (Mirror with motion: 7/671 gaps off-grid, `videorate` 9/660) | ~6 ms Mirror, up to 17 ms Extend | on (`CORPETI_VIDEORATE=1` reverts the limiter) |
 | The PTS mapper no longer lets a slow anchor frame (e.g. the first IDR) keep every later frame up to 20 ms ahead of the configured lead | 0–20 ms, varies per session | on |
 
 ## A/B experiments (one variable at a time)
@@ -46,6 +47,7 @@ window (Extend). Take at least 5 readings per row.
 | 4 | `CORPETI_AUDIO_LEAD_MS=20` | audio PTS lead equal to the video lead (default 50 ms). Listen for crackles |
 | 5 | `CORPETI_VIRTUAL_HZ=120` | Extend only: renders the virtual monitor at 120 Hz, so each sent frame is fresher |
 | 6 | `CORPETI_PES_UNBOUNDED=1` | old PES layout; should be ~17 ms slower if the TV's demuxer behaves like `tsdemux` |
+| 7 | `CORPETI_VIDEORATE=1` | old `videorate` path. Use it if row 0 stutters or judders, to see whether the limiter is the cause |
 
 ## TV settings worth trying
 
