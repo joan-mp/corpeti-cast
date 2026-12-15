@@ -138,10 +138,16 @@ object MediaCastController {
                 finish(app)
                 return@launch
             }
+            // Stop was pressed while the TV was still loading.
+            if (!isActive) {
+                CorpetiNative.nativeMediaControl("stop", 0)
+                finish(app)
+                return@launch
+            }
             current = media
             currentRenderer = renderer
             currentSubtitle = subtitle
-            poll(app, resumeAt)
+            poll(app, resumeAt, isImage = media.mime.startsWith("image/"))
         }
     }
 
@@ -181,7 +187,7 @@ object MediaCastController {
         return st
     }
 
-    private suspend fun poll(app: Context, resumeAt: Long?) {
+    private suspend fun poll(app: Context, resumeAt: Long?, isImage: Boolean) {
         var seenPlaying = false
         var resumePending = resumeAt?.takeIf { it > 0 }
         var stoppedPolls = 0
@@ -198,7 +204,8 @@ object MediaCastController {
                 }
             }
             // The player finished the file, or something else took over the TV.
-            val idle = st.state == "stopped" || st.state == "no_media_present"
+            // Photos: players differ in what they report while showing one, so never end it here.
+            val idle = !isImage && (st.state == "stopped" || st.state == "no_media_present")
             val settled = seenPlaying || System.currentTimeMillis() - started > 30_000
             stoppedPolls = if (idle && settled) stoppedPolls + 1 else 0
             errorPolls = if (st.error != null) errorPolls + 1 else 0
