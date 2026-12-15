@@ -255,7 +255,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corpeti-android-ffi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "corpeti-core",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-chromecast"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-daemon"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-dlna"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "corpeti-chromecast",
@@ -363,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-media"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-mux"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-sink"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "corpeti-wfd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytes",
