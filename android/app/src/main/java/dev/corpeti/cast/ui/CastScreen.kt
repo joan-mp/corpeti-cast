@@ -463,8 +463,12 @@ private fun DeviceRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
+            val subtitle = when {
+                tv.isChromecast && tv.source == "Saved" -> "${tv.ip} · Chromecast (Saved)"
+                else -> "${tv.ip} · ${tv.source}"
+            }
             Text(
-                text = "${tv.ip} · ${tv.source}",
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -620,7 +624,7 @@ private fun AdvancedSettingsSheet(
             OutlinedTextField(
                 value = directIpText,
                 onValueChange = { directIpText = it },
-                placeholder = { Text("192.168.0.210") },
+                placeholder = { Text("192.168.0.210 or 192.168.0.215:8009") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(10.dp),

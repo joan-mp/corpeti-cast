@@ -9,6 +9,7 @@ enum class ResolutionPreset(val label: String, val width: Int, val height: Int, 
 }
 
 enum class LatencyPreset(val label: String, val shortLabel: String, val playoutMs: Int, val sinkMode: String) {
+    ULTRA_LOW("Ultra-Low (20 ms)", "20 ms", 20, "low"),
     LOW("Low (40 ms)", "40 ms", 40, "low"),
     BALANCED("Balanced (80 ms)", "80 ms", 80, "normal"),
     SMOOTH("Smooth (100 ms)", "100 ms", 100, "normal"),
@@ -31,11 +32,11 @@ enum class EncoderOption(val label: String, val useCompatSoftware: Boolean) {
 
 data class CastSettings(
     val resolution: ResolutionPreset = ResolutionPreset.P1080_60,
-    val latency: LatencyPreset = LatencyPreset.LOW,
+    val latency: LatencyPreset = LatencyPreset.ULTRA_LOW,
     val videoCodec: VideoCodecOption = VideoCodecOption.H264,
     val encoder: EncoderOption = EncoderOption.HARDWARE,
     val audioCodec: AudioCodecOption = AudioCodecOption.LPCM,
-    val bitrateMbps: Int = 14,
+    val bitrateMbps: Int = 18,
     val includeAudio: Boolean = true,
     val lastDirectAddress: String = "",
 )
@@ -44,7 +45,7 @@ class CastSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("corpeti_cast_prefs", Context.MODE_PRIVATE)
 
     companion object {
-        private const val PREFS_VERSION = 4
+        private const val PREFS_VERSION = 5
     }
 
     fun load(): CastSettings {
@@ -55,7 +56,7 @@ class CastSettingsStore(context: Context) {
             return migrated
         }
         val resName = prefs.getString("resolution", ResolutionPreset.P1080_60.name)
-        val latName = prefs.getString("latency", LatencyPreset.SMOOTH.name)
+        val latName = prefs.getString("latency", LatencyPreset.ULTRA_LOW.name)
         val codecName = prefs.getString("codec", VideoCodecOption.H264.name)
         val encoderName = prefs.getString("encoder", EncoderOption.HARDWARE.name)
         val audioCodecName = prefs.getString("audio_codec", AudioCodecOption.LPCM.name)
@@ -63,14 +64,14 @@ class CastSettingsStore(context: Context) {
             resolution = ResolutionPreset.entries.firstOrNull { it.name == resName }
                 ?: ResolutionPreset.P1080_60,
             latency = LatencyPreset.entries.firstOrNull { it.name == latName }
-                ?: LatencyPreset.SMOOTH,
+                ?: LatencyPreset.ULTRA_LOW,
             videoCodec = VideoCodecOption.entries.firstOrNull { it.name == codecName }
                 ?: VideoCodecOption.H264,
             encoder = EncoderOption.entries.firstOrNull { it.name == encoderName }
                 ?: EncoderOption.HARDWARE,
             audioCodec = AudioCodecOption.entries.firstOrNull { it.name == audioCodecName }
                 ?: AudioCodecOption.LPCM,
-            bitrateMbps = prefs.getInt("bitrate_mbps", 6).coerceIn(4, 24),
+            bitrateMbps = prefs.getInt("bitrate_mbps", 18).coerceIn(4, 24),
             includeAudio = prefs.getBoolean("include_audio", true),
             lastDirectAddress = lastAddr,
         )

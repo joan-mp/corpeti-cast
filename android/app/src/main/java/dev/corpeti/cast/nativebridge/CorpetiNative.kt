@@ -35,9 +35,12 @@ data class DiscoveredTv(
     val ip: String,
     val port: Int = 7250,
     val source: String = "mDNS",
-)
+    val protocol: String = "miracast",
+) {
+    val isChromecast: Boolean get() = protocol == "chromecast" || port == 8009
+}
 
-/** A DLNA/UPnP media player (TV, speaker) that can play files itself. */
+/** A DLNA/UPnP or Chromecast media player (TV, speaker) that can play files itself. */
 data class MediaRenderer(
     val id: String,
     val name: String,
@@ -46,6 +49,7 @@ data class MediaRenderer(
     val sinkMimes: List<String>,
     /** The renderer as Rust serialised it, handed back unchanged to play on it. */
     val json: String,
+    val protocol: String = "dlna",
 ) {
     private fun plays(prefix: String) = sinkMimes.isEmpty() || sinkMimes.any { it.startsWith(prefix) }
 
@@ -57,7 +61,7 @@ data class MediaRenderer(
 
     val playsVideo: Boolean get() = plays("video/")
 
-    /** "Plays video, music and photos" */
+    /** "Plays video, music and photos" (prefixed with "Chromecast · " for Cast receivers) */
     val capabilities: String
         get() {
             val kinds = listOfNotNull(
@@ -65,11 +69,12 @@ data class MediaRenderer(
                 "music".takeIf { plays("audio/") },
                 "photos".takeIf { plays("image/") },
             )
-            return when (kinds.size) {
+            val base = when (kinds.size) {
                 0 -> "Media player"
                 1 -> "Plays ${kinds[0]}"
                 else -> "Plays " + kinds.dropLast(1).joinToString(", ") + " and " + kinds.last()
             }
+            return if (protocol == "chromecast") "Chromecast · $base" else base
         }
 }
 
@@ -183,6 +188,30 @@ object CorpetiNative {
     external fun nativeStopSession(handle: Long)
 
     @JvmStatic
+    external fun nativeStartChromecastSession(
+        targetIp: String,
+        castPort: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        playoutDelayMs: Int,
+        audioEnabled: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun nativePushAudioOpus(
+        handle: Long,
+        buffer: ByteBuffer,
+        offset: Int,
+        length: Int,
+        samplesPerChannel: Int,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeScanChromecastJson(timeoutMs: Int): String
+
+    @JvmStatic
     external fun nativeScanMiceJson(timeoutMs: Int): String
 
     fun getNegotiated(handle: Long): NegotiatedInfo {
@@ -237,6 +266,28 @@ object CorpetiNative {
         return out
     }
 
+    fun scanChromecasts(timeoutMs: Int = 2500): List<DiscoveredTv> {
+        val arr = JSONArray(nativeScanChromecastJson(timeoutMs))
+        val out = ArrayList<DiscoveredTv>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val ip = o.optString("ip", "")
+            if (ip.isBlank()) continue
+            val port = o.optInt("port", 8009)
+            out.add(
+                DiscoveredTv(
+                    id = o.optString("id", "chromecast:$ip:$port"),
+                    name = o.optString("name", "Chromecast ($ip)"),
+                    ip = ip,
+                    port = port,
+                    source = "Chromecast",
+                    protocol = "chromecast",
+                )
+            )
+        }
+        return out
+    }
+
     @JvmStatic
     external fun nativeScanRenderersJson(timeoutMs: Int): String
 
@@ -271,6 +322,7 @@ object CorpetiNative {
                 ip = o.optString("ip"),
                 sinkMimes = (0 until (mimes?.length() ?: 0)).map { mimes!!.getString(it) },
                 json = o.toString(),
+                protocol = o.optString("protocol", "dlna"),
             )
         }
     }
