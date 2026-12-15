@@ -128,7 +128,11 @@ object MediaCastController {
                 val subFd = subtitle?.let { app.contentResolver.openFileDescriptor(it.uri, "r")?.detachFd() } ?: -1
                 CorpetiNative.nativePlayMedia(renderer.json, fd, media.mime, media.name, subFd, subtitle?.name ?: "")
             }.getOrElse {
-                _error.value = it.message ?: "Cannot open the file"
+                _error.value = when (it) {
+                    is SecurityException -> "Corpeti Cast was not allowed to read ${media.name}. Choose it with \"Choose a video, song or photo\" instead."
+                    is java.io.FileNotFoundException -> "${media.name} is no longer there"
+                    else -> it.message ?: "Cannot open ${media.name}"
+                }
                 null
             }
             if (ok == false) {
