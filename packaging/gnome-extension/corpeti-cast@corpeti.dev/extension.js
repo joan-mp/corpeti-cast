@@ -88,6 +88,17 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         });
         this._disconnectItem.visible = false;
 
+        this.menu.addAction('Play a File on TV...', () => {
+            const gui = resolveBin('corpeti-cast-gui');
+            if (!gui)
+                return;
+            try {
+                Gio.Subprocess.new([gui, '--choose-file'], Gio.SubprocessFlags.NONE);
+            } catch (_e) {
+                // GUI not launchable
+            }
+        });
+
         this.menu.addAction('Settings...', () => {
             const gui = resolveBin('corpeti-cast-gui');
             if (gui) {

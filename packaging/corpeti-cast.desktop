@@ -2,11 +2,17 @@
 Name=Corpeti Cast
 GenericName=Wireless Display Caster
 Comment=Apple-AirPlay-grade ultra-low-latency Miracast & Presentation caster for Linux
-Exec=corpeti-cast-gui
+Exec=corpeti-cast-gui %F
 Icon=corpeti-cast
 Terminal=false
 Type=Application
 Categories=AudioVideo;Utility;
-Keywords=miracast;airplay;chromecast;cast;tv;display;wireless;monitor;slides;
+Keywords=miracast;airplay;chromecast;cast;tv;display;wireless;monitor;slides;dlna;video;play;
 StartupNotify=true
 StartupWMClass=dev.corpeti.Cast
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mp2t;video/mpeg;video/x-ms-wmv;video/x-flv;video/3gpp;audio/mpeg;audio/mp4;audio/x-m4a;audio/aac;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/wav;audio/x-wav;
+Actions=play-file;
+
+[Desktop Action play-file]
+Name=Play a File on TV…
+Exec=corpeti-cast-gui --choose-file
