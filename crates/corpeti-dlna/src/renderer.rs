@@ -13,6 +13,7 @@ use tracing::debug;
 const MEDIA_RENDERER: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport";
 const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl";
+const CONNECTION_MANAGER: &str = "urn:schemas-upnp-org:service:ConnectionManager";
 
 /// A TV or speaker that plays media from a URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,26 @@ pub struct Renderer {
     pub av_transport_url: String,
     pub rendering_control_type: Option<String>,
     pub rendering_control_url: Option<String>,
+    /// MIME types the renderer says it plays (empty = it did not say).
+    #[serde(default)]
+    pub sink_mimes: Vec<String>,
+}
+
+impl Renderer {
+    fn plays(&self, kind: &str) -> bool {
+        self.sink_mimes.is_empty() || self.sink_mimes.iter().any(|m| m.starts_with(kind))
+    }
+
+    /// Whether it plays video (true when unknown).
+    pub fn plays_video(&self) -> bool {
+        self.plays("video/")
+    }
+
+    /// Whether it plays files of this MIME type's kind (video/audio/image; true when unknown).
+    pub fn plays_kind_of(&self, mime: &str) -> bool {
+        mime.split_once('/')
+            .is_none_or(|(kind, _)| self.plays(&format!("{kind}/")))
+    }
 }
 
 /// Playback state reported by the renderer.
@@ -150,10 +171,64 @@ pub async fn describe(location: &str) -> Result<Option<Renderer>> {
     if resp.status != 200 {
         bail!("HTTP {} for {location}", resp.status);
     }
-    parse_description(location, &resp.body)
+    let Some((mut renderer, cm)) = parse_description(location, &resp.body)? else {
+        return Ok(None);
+    };
+    if let Some((st, url)) = cm {
+        match soap_call(&url, &st, "GetProtocolInfo", &[]).await {
+            Ok(body) => {
+                renderer.sink_mimes = sink_mimes(&xml::text(&body, "Sink").unwrap_or_default())
+            }
+            Err(e) => debug!("{}: no protocol info: {e:#}", renderer.name),
+        }
+    }
+    Ok(Some(renderer))
 }
 
-pub fn parse_description(location: &str, body: &str) -> Result<Option<Renderer>> {
+/// MIME types from a ConnectionManager `Sink` protocolInfo list (`http-get:*:<mime>:<flags>,...`).
+pub fn sink_mimes(sink: &str) -> Vec<String> {
+    let mut out: Vec<String> = sink
+        .split(',')
+        .filter_map(|p| {
+            let mut f = p.trim().splitn(4, ':');
+            (f.next()? == "http-get").then_some(())?;
+            f.next()?;
+            let mime = f.next()?.split(';').next()?.trim().to_ascii_lowercase();
+            (!mime.is_empty() && mime != "*").then_some(mime)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Drops the IP prefix and device-id suffix some renderers put in their name
+/// (`192.168.0.198 - Sonos Arc - RINCON_38420BEF20BE01400` -> `Sonos Arc`).
+fn display_name(raw: &str, ip: IpAddr) -> String {
+    let mut name = raw.trim();
+    if let Some(rest) = name.strip_prefix(&format!("{ip} - ")) {
+        name = rest;
+    }
+    if let Some((head, tail)) = name.rsplit_once(" - ")
+        && tail.len() >= 12
+        && tail
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        name = head;
+    }
+    name.to_string()
+}
+
+type ServiceRef = (String, String);
+
+/// Parses a device description into a renderer plus its ConnectionManager, if it has
+/// AVTransport. Services are taken from the device that holds AVTransport (Sonos also
+/// embeds a MediaServer with its own ConnectionManager).
+pub fn parse_description(
+    location: &str,
+    body: &str,
+) -> Result<Option<(Renderer, Option<ServiceRef>)>> {
     let base = Url::parse(
         &xml::text(body, "URLBase")
             .filter(|b| b.starts_with("http://"))
@@ -164,36 +239,47 @@ pub fn parse_description(location: &str, body: &str) -> Result<Option<Renderer>>
         .host
         .parse()
         .with_context(|| format!("renderer host {} is not an IP", loc.host))?;
-    let mut av = None;
-    let mut rc = None;
-    for svc in xml::blocks(body, "service") {
-        let (Some(st), Some(ctl)) = (xml::text(svc, "serviceType"), xml::text(svc, "controlURL"))
-        else {
-            continue;
-        };
-        if av.is_none() && st.starts_with(AV_TRANSPORT) {
-            av = Some((st, base.join(&ctl)));
-        } else if rc.is_none() && st.starts_with(RENDERING_CONTROL) {
-            rc = Some((st, base.join(&ctl)));
-        }
-    }
-    let Some((av_type, av_url)) = av else {
+    let services = |list: &str| -> Vec<ServiceRef> {
+        xml::blocks(list, "service")
+            .into_iter()
+            .filter_map(|svc| {
+                Some((
+                    xml::text(svc, "serviceType")?,
+                    base.join(&xml::text(svc, "controlURL")?),
+                ))
+            })
+            .collect()
+    };
+    let Some(list) = xml::blocks(body, "serviceList")
+        .into_iter()
+        .map(services)
+        .find(|l| l.iter().any(|(st, _)| st.starts_with(AV_TRANSPORT)))
+    else {
         return Ok(None);
     };
+    let find = |prefix: &str| list.iter().find(|(st, _)| st.starts_with(prefix)).cloned();
+    let (av_type, av_url) = find(AV_TRANSPORT).expect("checked above");
+    let rc = find(RENDERING_CONTROL);
+    let cm = find(CONNECTION_MANAGER);
     let udn = xml::text(body, "UDN").unwrap_or_else(|| location.to_string());
     let name = xml::text(body, "friendlyName")
+        .map(|n| display_name(&n, ip))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Media renderer ({ip})"));
-    Ok(Some(Renderer {
-        id: format!("dlna:{}", udn.trim_start_matches("uuid:")),
-        name,
-        ip,
-        location: location.to_string(),
-        av_transport_type: av_type,
-        av_transport_url: av_url,
-        rendering_control_type: rc.as_ref().map(|r| r.0.clone()),
-        rendering_control_url: rc.map(|r| r.1),
-    }))
+    Ok(Some((
+        Renderer {
+            id: format!("dlna:{}", udn.trim_start_matches("uuid:")),
+            name,
+            ip,
+            location: location.to_string(),
+            av_transport_type: av_type,
+            av_transport_url: av_url,
+            rendering_control_type: rc.as_ref().map(|r| r.0.clone()),
+            rendering_control_url: rc.map(|r| r.1),
+            sink_mimes: Vec::new(),
+        },
+        cm,
+    )))
 }
 
 /// What is being played, for the renderer's metadata.
@@ -414,9 +500,14 @@ mod tests {
 
     #[test]
     fn parses_a_renderer_description() {
-        let r = parse_description("http://192.168.0.210:1527/desc/MediaRenderer.xml", LG_DESC)
-            .unwrap()
-            .unwrap();
+        let (r, cm) =
+            parse_description("http://192.168.0.210:1527/desc/MediaRenderer.xml", LG_DESC)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            cm.unwrap().1,
+            "http://192.168.0.210:1527/ConnectionManager/control.xml"
+        );
         assert_eq!(r.id, "dlna:3745bd51-9bcf-f735-fc5c-ad805dd75449");
         assert_eq!(r.name, "[LG] webOS TV OLED65GX6LA");
         assert_eq!(r.ip, "192.168.0.210".parse::<IpAddr>().unwrap());
@@ -438,6 +529,58 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn embedded_renderer_uses_its_own_services_and_a_clean_name() {
+        let sonos = r#"<root><URLBase>http://192.168.0.198:1400/</URLBase><device>
+<deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType>
+<friendlyName>192.168.0.198 - Sonos Arc - RINCON_38420BEF20BE01400</friendlyName><UDN>uuid:RINCON_38420BEF20BE01400</UDN>
+<serviceList><service><serviceType>urn:schemas-upnp-org:service:AlarmClock:1</serviceType><controlURL>/AlarmClock/Control</controlURL></service></serviceList>
+<deviceList>
+<device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/MediaServer/ConnectionManager/Control</controlURL></service>
+</serviceList></device>
+<device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><serviceList>
+<service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/MediaRenderer/RenderingControl/Control</controlURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/MediaRenderer/ConnectionManager/Control</controlURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/MediaRenderer/AVTransport/Control</controlURL></service>
+</serviceList></device></deviceList></device></root>"#;
+        let (r, cm) = parse_description(
+            "http://192.168.0.198:1400/xml/device_description.xml",
+            sonos,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.name, "Sonos Arc");
+        assert_eq!(
+            r.av_transport_url,
+            "http://192.168.0.198:1400/MediaRenderer/AVTransport/Control"
+        );
+        assert_eq!(
+            cm.unwrap().1,
+            "http://192.168.0.198:1400/MediaRenderer/ConnectionManager/Control"
+        );
+        assert_eq!(
+            display_name("Living Room TV - 2nd", "10.0.0.1".parse().unwrap()),
+            "Living Room TV - 2nd"
+        );
+    }
+
+    #[test]
+    fn sink_protocols_give_what_a_renderer_plays() {
+        let mimes = sink_mimes(
+            "http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC,http-get:*:audio/L16;rate=44100;channels=2:*,\
+             http-get:*:audio/mpeg:*,rtsp-rtp-udp:*:video/x:*,http-get:*:VIDEO/MP4:*,http-get:*:*:*",
+        );
+        assert_eq!(mimes, ["audio/l16", "audio/mpeg", "video/mp4"]);
+        let mut r = parse_description("http://192.168.0.210:1527/d.xml", LG_DESC)
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(r.plays_video() && r.plays_kind_of("image/png"));
+        r.sink_mimes = vec!["audio/flac".into(), "audio/mpeg".into()];
+        assert!(!r.plays_video() && r.plays_kind_of("audio/ogg") && !r.plays_kind_of("video/mp4"));
     }
 
     #[test]

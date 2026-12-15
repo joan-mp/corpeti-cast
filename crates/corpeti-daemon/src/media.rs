@@ -40,11 +40,11 @@ impl MediaService {
         Ok(found)
     }
 
-    async fn resolve(&self, query: Option<&str>) -> Result<Renderer> {
+    async fn resolve(&self, query: Option<&str>, mime: &str) -> Result<Renderer> {
         if self.renderers.read().is_empty() {
             self.discover(3).await?;
         }
-        let pick = |list: &[Renderer]| select_renderer(list, query);
+        let pick = |list: &[Renderer]| select_renderer(list, query, mime);
         if let Some(r) = pick(&self.renderers.read()) {
             return r;
         }
@@ -64,7 +64,7 @@ impl MediaService {
             bail!("media path must be absolute: {}", path.display());
         }
         let source = MediaSource::open(path)?;
-        let renderer = self.resolve(query).await?;
+        let renderer = self.resolve(query, &source.mime).await?;
         // Playing a file replaces Screen Share on that TV; end the Miracast session cleanly.
         let mut note = String::new();
         if active_cast_ip(&engine.state.read()) == Some(renderer.ip) {
@@ -114,9 +114,15 @@ impl MediaService {
 
 /// Picks a renderer by id, IP or case-insensitive name fragment; with no query,
 /// the only renderer found. `None` means nothing matched (search again).
-fn select_renderer(list: &[Renderer], query: Option<&str>) -> Option<Result<Renderer>> {
+fn select_renderer(list: &[Renderer], query: Option<&str>, mime: &str) -> Option<Result<Renderer>> {
     let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) else {
-        return match list {
+        // Without a choice, skip players that cannot play this kind of file (a speaker for a video).
+        let able: Vec<Renderer> = list
+            .iter()
+            .filter(|r| r.plays_kind_of(mime))
+            .cloned()
+            .collect();
+        return match able.as_slice() {
             [] => None,
             [only] => Some(Ok(only.clone())),
             many => Some(Err(anyhow!(
@@ -163,6 +169,7 @@ mod tests {
             av_transport_url: String::new(),
             rendering_control_type: None,
             rendering_control_url: None,
+            sink_mimes: Vec::new(),
         }
     }
 
@@ -171,37 +178,53 @@ mod tests {
         let tv = r("[LG] webOS TV OLED65GX6LA", "192.168.0.210");
         let sonos = r("192.168.0.198 - Sonos Arc", "192.168.0.198");
         let both = [tv.clone(), sonos.clone()];
-        assert!(select_renderer(&[], None).is_none());
+        assert!(select_renderer(&[], None, "video/mp4").is_none());
+        let mut speaker = sonos.clone();
+        speaker.sink_mimes = vec!["audio/mpeg".into()];
+        let tv_and_speaker = [tv.clone(), speaker.clone()];
         assert_eq!(
-            select_renderer(std::slice::from_ref(&tv), None)
+            select_renderer(&tv_and_speaker, None, "video/mp4")
                 .unwrap()
                 .unwrap(),
             tv
         );
         assert!(
-            select_renderer(&both, None)
+            select_renderer(&tv_and_speaker, None, "audio/flac")
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            select_renderer(std::slice::from_ref(&tv), None, "video/mp4")
+                .unwrap()
+                .unwrap(),
+            tv
+        );
+        assert!(
+            select_renderer(&both, None, "video/mp4")
                 .unwrap()
                 .unwrap_err()
                 .to_string()
                 .contains("Sonos Arc")
         );
         assert_eq!(
-            select_renderer(&both, Some("192.168.0.210"))
+            select_renderer(&both, Some("192.168.0.210"), "video/mp4")
                 .unwrap()
                 .unwrap(),
             tv
         );
         assert_eq!(
-            select_renderer(&both, Some("sonos")).unwrap().unwrap(),
+            select_renderer(&both, Some("sonos"), "video/mp4")
+                .unwrap()
+                .unwrap(),
             sonos
         );
         assert_eq!(
-            select_renderer(&both, Some("dlna:[LG] webOS TV OLED65GX6LA"))
+            select_renderer(&both, Some("dlna:[LG] webOS TV OLED65GX6LA"), "video/mp4")
                 .unwrap()
                 .unwrap(),
             tv
         );
-        assert!(select_renderer(&both, Some("kitchen")).is_none());
+        assert!(select_renderer(&both, Some("kitchen"), "video/mp4").is_none());
     }
 
     #[test]
