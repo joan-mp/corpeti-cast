@@ -172,7 +172,6 @@ class MainActivity : ComponentActivity() {
                             onResume = { MediaCastController.resume() },
                             onStop = { MediaCastController.stop(this@MainActivity) },
                             onSeek = { MediaCastController.seek(it) },
-                            onVolume = { MediaCastController.setVolume(it) },
                             // Subtitle MIME types are inconsistent (text/plain, application/x-subrip...).
                             onChooseSubtitles = { pickSubtitleLauncher.launch(arrayOf("*/*")) },
                             onRemoveSubtitles = { MediaCastController.changeSubtitle(this@MainActivity, null) },

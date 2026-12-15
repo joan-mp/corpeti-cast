@@ -168,9 +168,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self._media_poll_busy = False
         self._media_poll_tick = 0
         self._seek_block_until = 0.0
-        self._volume_block_until = 0.0
         self._seek_timer = 0
-        self._volume_timer = 0
         self._syncing_renderers = False
         self.current_media_path: str | None = None
         self.media_probe: dict | None = None
@@ -405,15 +403,6 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.media_seek_row = seek_row
         self.media_box.append(seek_row)
 
-        self.media_volume_row = Adw.ActionRow(title="Volume")
-        self.media_volume_row.add_prefix(Gtk.Image.new_from_icon_name("audio-volume-high-symbolic"))
-        self.media_volume = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self.media_volume.set_draw_value(False)
-        self.media_volume.set_size_request(170, -1)
-        self.media_volume.set_valign(Gtk.Align.CENTER)
-        self.media_volume.connect("change-value", self._on_media_volume_changed)
-        self.media_volume_row.add_suffix(self.media_volume)
-        self.media_box.append(self.media_volume_row)
 
         self.media_box.set_visible(False)
         return self.media_box
@@ -790,20 +779,6 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self._seek_timer = GLib.timeout_add(350, fire)
         return False
 
-    def _on_media_volume_changed(self, scale: Gtk.Scale, _scroll, _value: float) -> bool:
-        self._volume_block_until = time.monotonic() + 2.0
-        if self._volume_timer:
-            GLib.source_remove(self._volume_timer)
-
-        def fire():
-            self._volume_timer = 0
-            level = int(min(100, max(0, scale.get_value())))
-            self._media_action({"action": "volume", "level": level})
-            return False
-
-        self._volume_timer = GLib.timeout_add(250, fire)
-        return False
-
     def _schedule_media_poll(self) -> bool:
         if self._media_poll_busy:
             return False
@@ -912,11 +887,6 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.media_embed_row.set_active(bool(self.media_prepare.get("embed_subtitles")))
         self._syncing_subs = False
         self.media_tracks_row.set_visible(bool(probe) and bool(self.media_tracks_row.get_title()))
-
-        vol = m.get("volume")
-        self.media_volume_row.set_visible(vol is not None)
-        if vol is not None and time.monotonic() >= self._volume_block_until:
-            self.media_volume.set_value(vol)
 
     def _build_advanced_page(self) -> Adw.NavigationPage:
         toolbar = Adw.ToolbarView()

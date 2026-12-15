@@ -63,7 +63,6 @@ class MediaActions(
     val onResume: () -> Unit = {},
     val onStop: () -> Unit = {},
     val onSeek: (Long) -> Unit = {},
-    val onVolume: (Int) -> Unit = {},
     val onChooseSubtitles: () -> Unit = {},
     val onRemoveSubtitles: () -> Unit = {},
     val onDismissError: () -> Unit = {},
@@ -199,23 +198,6 @@ fun NowPlayingCard(pb: MediaPlayback, actions: MediaActions) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-
-            pb.volume?.let { vol ->
-                var dragging by remember { mutableStateOf<Float?>(null) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Volume", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(64.dp))
-                    Slider(
-                        value = dragging ?: vol.toFloat(),
-                        onValueChange = { dragging = it },
-                        onValueChangeFinished = {
-                            dragging?.let { actions.onVolume(it.toInt()) }
-                            dragging = null
-                        },
-                        valueRange = 0f..100f,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
             }
         }
     }

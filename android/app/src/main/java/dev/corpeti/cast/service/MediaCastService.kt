@@ -165,7 +165,6 @@ object MediaCastController {
     fun pause() = control("pause")
     fun resume() = control("resume")
     fun seek(secs: Long) = control("seek", secs)
-    fun setVolume(level: Int) = control("volume", level.toLong())
 
     fun stop(context: Context) {
         val app = context.applicationContext
