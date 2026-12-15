@@ -88,6 +88,30 @@ impl CastDevice {
             last_seen_unix_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
+
+    pub fn chromecast(name: impl Into<String>, ip: IpAddr, port: u16) -> Self {
+        Self {
+            id: format!("chromecast:{}:{}", ip, port),
+            name: name.into(),
+            protocol: CastProtocol::Chromecast,
+            ip: Some(ip),
+            port,
+            mac_address: None,
+            dbus_path: None,
+            signal_strength: None,
+            capabilities: DeviceCapabilities {
+                supports_1080p60: true,
+                supports_1440p60: false,
+                supports_lpcm: false,
+                supports_aac: true,
+                supports_uibc: false,
+                supports_wfd_r2: false,
+                max_throughput_mbps: 150,
+                session_available: true,
+            },
+            last_seen_unix_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
 }
 
 /// Connection lifecycle state of an active cast session.

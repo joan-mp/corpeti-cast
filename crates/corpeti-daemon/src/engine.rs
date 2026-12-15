@@ -67,6 +67,7 @@ pub struct CastEngine {
     pub state: RwLock<SessionState>,
     pub devices: RwLock<Vec<CastDevice>>,
     pub active_config: RwLock<Option<CastSessionConfig>>,
+    pub active_device_ip: RwLock<Option<IpAddr>>,
     pub latest_telemetry: RwLock<Option<TelemetrySnapshot>>,
     session_seq: AtomicU64,
     active_session_id: AtomicU64,
@@ -81,6 +82,7 @@ impl CastEngine {
             state: RwLock::new(SessionState::Idle),
             devices: RwLock::new(Vec::new()),
             active_config: RwLock::new(None),
+            active_device_ip: RwLock::new(None),
             latest_telemetry: RwLock::new(None),
             session_seq: AtomicU64::new(0),
             active_session_id: AtomicU64::new(0),
@@ -127,7 +129,7 @@ impl CastEngine {
         Ok(found)
     }
 
-    /// Connects to a Miracast receiver (P2P, MS-MICE, or Direct IP) and launches the full zero-copy pipeline!
+    /// Connects to a Miracast (P2P, MS-MICE, Direct IP) or Chromecast receiver and launches the zero-copy pipeline!
     pub async fn start_cast(
         self: &Arc<Self>,
         device: CastDevice,
@@ -135,7 +137,10 @@ impl CastEngine {
     ) -> Result<()> {
         if !matches!(
             device.protocol,
-            CastProtocol::MiracastP2p | CastProtocol::MiracastMice | CastProtocol::DirectWfd
+            CastProtocol::MiracastP2p
+                | CastProtocol::MiracastMice
+                | CastProtocol::DirectWfd
+                | CastProtocol::Chromecast
         ) {
             bail!(
                 "Protocol {} is discovery-only and not yet supported for streaming",
@@ -153,6 +158,7 @@ impl CastEngine {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         *self.active_config.write() = Some(config.clone());
+        *self.active_device_ip.write() = device.ip;
         *self.latest_telemetry.write() = None;
         *self.state.write() = SessionState::ConnectingTransport {
             device_name: device.name.clone(),
@@ -169,15 +175,27 @@ impl CastEngine {
 
         let engine = self.clone();
         tokio::spawn(async move {
-            let result = run_cast_session(
-                session_id,
-                engine.clone(),
-                device,
-                config,
-                cmd_rx,
-                stop_flag,
-            )
-            .await;
+            let result = if device.protocol == CastProtocol::Chromecast {
+                crate::chromecast::run_chromecast_session(
+                    session_id,
+                    engine.clone(),
+                    device,
+                    config,
+                    cmd_rx,
+                    stop_flag,
+                )
+                .await
+            } else {
+                run_cast_session(
+                    session_id,
+                    engine.clone(),
+                    device,
+                    config,
+                    cmd_rx,
+                    stop_flag,
+                )
+                .await
+            };
 
             // Only touch shared engine state if we are STILL the active session (prevents old-task races!)
             if engine.active_session_id.load(Ordering::Acquire) == session_id {
@@ -192,6 +210,7 @@ impl CastEngine {
                         *engine.state.write() = SessionState::Idle;
                     }
                 }
+                *engine.active_device_ip.write() = None;
                 *engine.latest_telemetry.write() = None;
                 let mut guard = engine.active_handle.lock().await;
                 if guard.as_ref().map(|h| h.session_id) == Some(session_id) {
@@ -211,6 +230,7 @@ impl CastEngine {
         if let Some(h) = handle {
             h.stop_and_wait().await;
         }
+        *self.active_device_ip.write() = None;
         *self.latest_telemetry.write() = None;
         *self.state.write() = SessionState::Idle;
     }
@@ -768,6 +788,7 @@ async fn run_cast_session(
                     let payload = match aframe.codec {
                         AudioCodec::Lpcm48k => AudioPayload::Lpcm48kS16Le(&aframe.data),
                         AudioCodec::AacLc48k => AudioPayload::AacAdts(&aframe.data),
+                        AudioCodec::Opus48k => continue,
                     };
                     muxer.mux_audio_with_pcr(payload, apts, pcr, audio_ts_buf);
                     pump_metrics.record_audio_frame(aframe.data.len());

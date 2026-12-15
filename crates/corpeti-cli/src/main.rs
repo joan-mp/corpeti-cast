@@ -134,7 +134,7 @@ enum Commands {
     Diag,
     /// List active physical and virtual monitors
     Monitors,
-    /// Scan for Miracast TVs (Wi-Fi Direct P2P + LAN MS-MICE in parallel)
+    /// Scan for Miracast (Wi-Fi Direct P2P + LAN MS-MICE) and Chromecast displays in parallel
     Scan {
         #[arg(short, long, default_value_t = 5)]
         duration: u64,
@@ -142,9 +142,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Cast to a discovered TV (by name/ID) or direct IP[:port]
+    /// Cast to a discovered TV (Miracast or Chromecast, by name/ID) or direct IP[:port]
     Cast {
-        /// Device ID, partial name, or IP[:port] (default MICE port 7250)
+        /// Device ID, partial name, or IP[:port] (7250 = Miracast MICE, 8009 = Chromecast)
         target: String,
         #[arg(long, value_enum, default_value_t = ModeArg::Extend)]
         mode: ModeArg,
@@ -222,7 +222,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         notes: bool,
     },
-    /// Play a video, music or photo file on a TV or speaker (DLNA). The TV plays the file
+    /// Play a video, music or photo file on a TV or speaker (DLNA or Chromecast). The TV plays the file
     /// itself at full quality; control it with `corpeti-cast media` or the TV remote.
     Play {
         /// Media file to play
@@ -254,7 +254,7 @@ enum Commands {
         #[command(subcommand)]
         action: MediaCmd,
     },
-    /// List DLNA media players (TVs, speakers) on the network
+    /// List DLNA and Chromecast media players (TVs, speakers) on the network
     Renderers {
         #[arg(short, long, default_value_t = 3)]
         duration: u64,
@@ -364,7 +364,10 @@ async fn main() -> Result<()> {
         }
         Commands::Scan { duration, json } => {
             if !json {
-                println!("Scanning for Miracast displays (Wi-Fi Direct P2P + LAN MS-MICE) for {}s...", duration);
+                println!(
+                    "Scanning for Miracast (Wi-Fi Direct P2P + LAN MS-MICE) and Chromecast displays for {}s...",
+                    duration
+                );
             }
             let devices = match client.request(&DaemonRequest::StartScan { duration_secs: duration }).await {
                 Ok(DaemonResponse::Devices { devices }) => devices,
@@ -713,10 +716,10 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&renderers)?);
             } else if renderers.is_empty() {
-                println!("No DLNA media players found");
+                println!("No DLNA or Chromecast media players found");
             } else {
                 for r in renderers {
-                    println!("{:<40} {:<16} {}", r.name, r.ip, r.id);
+                    println!("{:<36} {:<11} {:<16} {}", r.name, r.protocol, r.ip, r.id);
                 }
             }
         }
@@ -898,8 +901,33 @@ fn yes_no(b: bool) -> &'static str {
 }
 
 async fn resolve_target(target: &str, client: &DaemonClient) -> Result<CastDevice> {
-    // Direct IP or IP:port?
+    // Explicit `chromecast:IP[:port]` target?
+    if let Some(rest) = target.strip_prefix("chromecast:") {
+        if let Ok(sock) = rest.parse::<std::net::SocketAddr>() {
+            return Ok(CastDevice::chromecast(
+                format!("Chromecast ({})", sock.ip()),
+                sock.ip(),
+                sock.port(),
+            ));
+        }
+        if let Ok(ip) = rest.parse::<IpAddr>() {
+            return Ok(CastDevice::chromecast(
+                format!("Chromecast ({})", ip),
+                ip,
+                corpeti_core::chromecast::DEFAULT_CHROMECAST_PORT,
+            ));
+        }
+    }
+
+    // Direct IP or IP:port? Port 8009 targets Chromecast; otherwise Miracast Direct/MICE.
     if let Ok(sock) = target.parse::<std::net::SocketAddr>() {
+        if sock.port() == corpeti_core::chromecast::DEFAULT_CHROMECAST_PORT {
+            return Ok(CastDevice::chromecast(
+                format!("Chromecast ({})", sock.ip()),
+                sock.ip(),
+                sock.port(),
+            ));
+        }
         return Ok(CastDevice::direct_ip(format!("TV ({})", sock), sock.ip(), sock.port()));
     }
     if let Ok(ip) = target.parse::<IpAddr>() {
@@ -926,7 +954,7 @@ async fn resolve_target(target: &str, client: &DaemonClient) -> Result<CastDevic
     devices
         .into_iter()
         .find(|d| d.id.to_ascii_lowercase() == t_low || d.name.to_ascii_lowercase().contains(&t_low))
-        .ok_or_else(|| anyhow!("Could not find Miracast display matching '{}'. Run `corpeti-cast scan` first.", target))
+        .ok_or_else(|| anyhow!("Could not find Miracast or Chromecast display matching '{}'. Run `corpeti-cast scan` first.", target))
 }
 
 fn parse_sink_latency(s: &str) -> std::result::Result<SinkLatencyMode, String> {

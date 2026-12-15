@@ -6,6 +6,7 @@ license.workspace = true
 description = "DLNA/UPnP media casting: renderer discovery, AVTransport control and a range-capable file server"
 
 [dependencies]
+corpeti-chromecast = { path = "../corpeti-chromecast" }
 anyhow.workspace = true
 serde.workspace = true
 tokio.workspace = true

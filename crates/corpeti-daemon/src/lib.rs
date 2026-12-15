@@ -1,3 +1,4 @@
+pub mod chromecast;
 pub mod client;
 pub mod engine;
 pub mod ipc_server;

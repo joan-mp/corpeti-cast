@@ -28,11 +28,13 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
   - Registers your casted TV directly in PipeWire as a selectable output device (with TV name, display icon, and system volume slider control).
   - Switch between laptop speakers/headphones and the TV directly from the **GNOME top-right volume picker** — zero competing in-app audio toggles.
   - Streams uncompressed **48 kHz 16-bit LPCM (0 ms codec latency)** or **AAC-LC**, and automatically restores your speakers on disconnect.
-- **Play Files on the TV (DLNA/UPnP)**:
-  - Send a video, song or photo to any DLNA/UPnP media player (most smart TVs, many speakers). The TV plays the file itself at full quality instead of mirroring the screen, and its remote works.
-  - Subtitle files next to the video (`Movie.srt`, `Movie.en.srt`, `.vtt`, `.ass`) are sent along. Audio and subtitle tracks inside the file are chosen with the TV remote.
+- **Play Files on the TV (DLNA/UPnP & Chromecast)**:
+  - Send a video, song or photo to any DLNA/UPnP media player or Chromecast / Google TV / Nest speaker. The TV plays the file itself at full quality instead of mirroring the screen, and its remote works.
+  - Subtitle files next to the video (`Movie.srt`, `Movie.en.srt`, `.vtt`, `.ass`) are sent along (`.srt` files are automatically converted to WebVTT in-memory for Chromecast). Audio and subtitle tracks inside the file are chosen with the TV remote.
   - With `ffmpeg` installed you can also, per file: choose which audio track the TV plays, convert audio the TV can't decode (e.g. DTS, TrueHD) to AAC, or put the subtitles inside the video for TVs that ignore subtitle files. The video is copied, never re-encoded.
   - From the app ("Play a File"), the Files "Open With" menu, the GNOME Quick Settings tile, the CLI, and the Android app (share a video to it).
+- **Chromecast / Google TV Support (CastV2 + Cast Streaming)**:
+  - Native pure-Rust CastV2 discovery (`_googlecast._tcp`), TLS/Protobuf control channel, Default Media Receiver (`CC1AD845`) file casting with CORS & SRT→WebVTT subtitles, and ultra-low-latency **Cast Streaming (`0F5096E8`)** live screen & Opus audio casting (Extend / Mirror / Window with live mode switching).
 - **Native GNOME Desktop Integration**:
   - Clean **GTK4 + libadwaita** desktop app (`corpeti-cast-gui`) with standard GNOME window controls, rounded corners, and main-screen mode switcher.
   - Minimal **GNOME Shell Quick Settings** menu tile (device list, Extend/Mirror/Window live toggle, Settings, Disconnect).
@@ -51,6 +53,7 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
 | **Android 10+ (APK)** | **Tier 1 (Verified)** | Native Jetpack Compose + shared Rust JNI core (`android/`); GPU EGL CFR 60 Hz pacer, 8-packet A-MPDU `AC_BE` transport, Quick Settings tile, instant TV recall & clean reconnect. Verified 1080p60 (40 ms / 24 Mbps, 0 `tx_bad`, 0 M13) on Pixel 10 Pro → LG OLED65GX6LA |
 | **NVIDIA GPU (`nvh264enc`)** | **Experimental** | Pipeline implemented, untested on real NVIDIA hardware — testers welcome! |
 | **LG webOS over LAN (MS-MICE)** | **Verified** | Tested on LG OLED65GX6LA (`1080p60` & `720p60` LPCM) |
+| **Chromecast / Google TV / Nest** | **Experimental** | CastV2 media casting (`CC1AD845`) + Cast Streaming (`0F5096E8` H.264/Opus UDP/RTP) implemented — real-device reports welcome! |
 | **Wi-Fi Direct P2P (Samsung / Roku / Fire TV / Dongles)** | **Experimental** | NetworkManager P2P + WFD IE implemented, needs real-device testing |
 | **H.265 / HEVC (WFD-R2)** | **Experimental** | Implemented with automatic fallback to H.264 High Profile on WFD-R1 TVs |
 
@@ -246,9 +249,10 @@ corpeti-cast/
 │   ├── corpeti-core/     # Shared config, device/protocol traits, telemetry & IPC types
 │   ├── corpeti-mux/      # Pure-Rust WFD MPEG-TS muxer/demuxer, H.264 SPS/AUD normalizer, RTP pacer
 │   ├── corpeti-wfd/      # WFD RTSP 1.0 (M1–M16), MS-MICE signaling, Wi-Fi P2P NM D-Bus
+│   ├── corpeti-chromecast/ # Pure-Rust CastV2 TLS/Protobuf, Default Media Receiver (CC1AD845) & Cast Streaming (0F5096E8)
 │   ├── corpeti-media/    # Dynamic VA-API/HEVC encoder, Mutter/Portal capture, PipeWire audio, Dash to Panel sync
 │   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous benchmark suite
-│   ├── corpeti-dlna/     # DLNA/UPnP media players: discovery, AVTransport control, file server
+│   ├── corpeti-dlna/     # Unified media file casting (DLNA/UPnP + Chromecast) and range/CORS file server
 │   ├── corpeti-daemon/      # `corpeti-castd` background daemon & Unix socket JSON-RPC server
 │   ├── corpeti-cli/         # `corpeti-cast` CLI
 │   └── corpeti-android-ffi/ # Android JNI bridge (`libcorpeti_android.so`)

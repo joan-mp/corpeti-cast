@@ -250,6 +250,7 @@ async fn run_end_to_end_live_cast(
                     let payload = match aframe.codec {
                         AudioCodec::Lpcm48k => AudioPayload::Lpcm48kS16Le(&aframe.data),
                         AudioCodec::AacLc48k => AudioPayload::AacAdts(&aframe.data),
+                        AudioCodec::Opus48k => continue,
                     };
                     muxer.mux_audio(payload, aframe.pts_90k, &mut ts_buf);
                     pump_metrics.record_audio_frame(aframe.data.len());

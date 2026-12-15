@@ -82,7 +82,7 @@ impl fmt::Display for AudioRoutingMode {
     }
 }
 
-/// WFD Audio Codec preference.
+/// Audio codec selection for screen casting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
@@ -91,6 +91,8 @@ pub enum AudioCodec {
     Lpcm48k,
     /// 48kHz stereo AAC-LC (192 kbps) — lower bandwidth when Wi-Fi is heavily congested.
     AacLc48k,
+    /// 48kHz stereo Opus (128 kbps) — native low-latency audio codec for Chromecast Cast Streaming.
+    Opus48k,
 }
 
 impl fmt::Display for AudioCodec {
@@ -98,6 +100,7 @@ impl fmt::Display for AudioCodec {
         match self {
             Self::Lpcm48k => write!(f, "LPCM 48kHz (0ms latency)"),
             Self::AacLc48k => write!(f, "AAC-LC 48kHz"),
+            Self::Opus48k => write!(f, "Opus 48kHz (Chromecast)"),
         }
     }
 }

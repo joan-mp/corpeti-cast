@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Corpeti Cast — Millisecond Latency Clock</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    color: #fff;
+    font-family: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    overflow: hidden;
+  }
+  #clock {
+    font-size: clamp(4rem, 13vw, 13rem);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.02em;
+    line-height: 1.05;
+  }
+  #ms {
+    color: #33d17a;
+  }
+  #meta {
+    margin-top: 1rem;
+    font-size: clamp(1.2rem, 2.5vw, 2.2rem);
+    font-variant-numeric: tabular-nums;
+    color: #aaa;
+  }
+  #bar {
+    margin-top: 2rem;
+    width: 85vw;
+    display: grid;
+    grid-template-columns: repeat(60, 1fr);
+    gap: 2px;
+    height: 48px;
+  }
+  .cell {
+    background: #1a1a1a;
+    border-radius: 2px;
+  }
+  .cell.on {
+    background: #33d17a;
+  }
+  #hint {
+    position: fixed;
+    bottom: 14px;
+    font-size: 0.9rem;
+    color: #666;
+  }
+</style>
+</head>
+<body>
+  <div id="clock"><span id="hms">00:00:00</span>.<span id="ms">000</span></div>
+  <div id="meta">t = <span id="elapsed">000000</span> ms &nbsp;|&nbsp; frame #<span id="frame">0</span> &nbsp;|&nbsp; <span id="fps">0.0</span> fps</div>
+  <div id="bar"></div>
+  <div id="hint">Space: pause/resume · R: reset · F: fullscreen</div>
+
+<script>
+  const hmsEl = document.getElementById("hms");
+  const msEl = document.getElementById("ms");
+  const elapsedEl = document.getElementById("elapsed");
+  const frameEl = document.getElementById("frame");
+  const fpsEl = document.getElementById("fps");
+  const bar = document.getElementById("bar");
+
+  const cells = [];
+  for (let i = 0; i < 60; i++) {
+    const d = document.createElement("div");
+    d.className = "cell";
+    bar.appendChild(d);
+    cells.push(d);
+  }
+
+  let running = true;
+  let start = performance.now();
+  let pausedAt = 0;
+  let frame = 0;
+  let lastFpsTime = performance.now();
+  let fpsFrames = 0;
+
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+
+  function tick(now) {
+    if (running) {
+      const d = new Date();
+      hmsEl.textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      msEl.textContent = pad(d.getMilliseconds(), 3);
+
+      const elapsed = Math.floor(now - start);
+      elapsedEl.textContent = pad(elapsed, 6);
+
+      cells[frame % 60].classList.remove("on");
+      frame++;
+      cells[frame % 60].classList.add("on");
+      frameEl.textContent = frame;
+
+      fpsFrames++;
+      if (now - lastFpsTime >= 500) {
+        fpsEl.textContent = ((fpsFrames * 1000) / (now - lastFpsTime)).toFixed(1);
+        fpsFrames = 0;
+        lastFpsTime = now;
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (running) {
+        running = false;
+        pausedAt = performance.now();
+      } else {
+        start += performance.now() - pausedAt;
+        running = true;
+      }
+    } else if (e.key === "r" || e.key === "R") {
+      start = performance.now();
+      frame = 0;
+    } else if (e.key === "f" || e.key === "F") {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+      else document.exitFullscreen();
+    }
+  });
+</script>
+</body>
+</html>

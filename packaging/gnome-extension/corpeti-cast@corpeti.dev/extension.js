@@ -271,7 +271,11 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
             devices = [];
         }
         const connectable = (devices || []).filter(
-            (d) => d.protocol === 'miracast_mice' || d.protocol === 'miracast_p2p' || d.protocol === 'direct_wfd'
+            (d) =>
+                d.protocol === 'miracast_mice' ||
+                d.protocol === 'miracast_p2p' ||
+                d.protocol === 'direct_wfd' ||
+                d.protocol === 'chromecast'
         );
         this._renderDevices(connectable);
     }
@@ -304,7 +308,9 @@ class CorpetiCastMenuToggle extends QuickSettings.QuickMenuToggle {
         }
         for (const dev of devices) {
             const label = dev.name || dev.id;
-            const target = dev.ip ? `${dev.ip}:${dev.port}` : dev.id;
+            const target = dev.protocol === 'chromecast'
+                ? dev.id
+                : (dev.ip ? `${dev.ip}:${dev.port}` : dev.id);
             this._devicesSection.addAction(label, () => {
                 const cli = resolveBin('corpeti-cast');
                 if (!cli) {
