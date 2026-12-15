@@ -29,6 +29,8 @@ pub struct MediaSource {
     pub size: u64,
     pub mime: String,
     pub title: String,
+    /// External subtitle file served and announced alongside the media.
+    pub subtitle: Option<Arc<MediaSource>>,
 }
 
 impl MediaSource {
@@ -38,13 +40,34 @@ impl MediaSource {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Video".into());
-        let mime = mime_for_path(path).with_context(|| {
-            format!(
-                "{} is not a known video, audio or image type",
-                path.display()
-            )
-        })?;
+        let mime = mime_for_path(path)
+            .filter(|m| !is_subtitle_mime(m))
+            .with_context(|| {
+                format!(
+                    "{} is not a known video, audio or image type",
+                    path.display()
+                )
+            })?;
         Self::from_file(file, mime.to_string(), title)
+    }
+
+    /// Opens an external subtitle file (`.srt`, `.vtt`, `.ass`, ...).
+    pub fn open_subtitle(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let mime = mime_for_path(path)
+            .filter(|m| is_subtitle_mime(m))
+            .with_context(|| format!("{} is not a known subtitle type", path.display()))?;
+        let title = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self::from_file(file, mime.to_string(), title)
+    }
+
+    /// Attaches an external subtitle file.
+    pub fn with_subtitle(mut self, subtitle: Option<MediaSource>) -> Self {
+        self.subtitle = subtitle.map(Arc::new);
+        self
     }
 
     /// Wraps an open file; it must be a regular file so it can be read at any offset.
@@ -58,6 +81,7 @@ impl MediaSource {
             size: meta.len(),
             mime,
             title,
+            subtitle: None,
         })
     }
 
@@ -72,7 +96,7 @@ impl MediaSource {
         }
     }
 
-    fn extension(&self) -> &'static str {
+    pub fn extension(&self) -> &'static str {
         EXTENSIONS
             .iter()
             .find(|(_, m)| *m == self.mime)
@@ -102,10 +126,44 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("ogg", "audio/ogg"),
     ("opus", "audio/ogg"),
     ("wav", "audio/wav"),
+    ("srt", "text/srt"),
+    ("vtt", "text/vtt"),
+    ("ass", "text/x-ssa"),
+    ("ssa", "text/x-ssa"),
+    ("smi", "smi/caption"),
+    ("sub", "text/x-microdvd"),
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
     ("png", "image/png"),
 ];
+
+fn is_subtitle_mime(mime: &str) -> bool {
+    mime.starts_with("text/") || mime == "smi/caption"
+}
+
+/// Subtitle files next to `video` that belong to it: same name, optionally with a
+/// language or label before the extension (`Movie.srt`, `Movie.en.srt`,
+/// `Movie.English.forced.ass`). Exact-name matches come first.
+pub fn find_sidecar_subtitles(video: &Path) -> Vec<std::path::PathBuf> {
+    let (Some(dir), Some(stem)) = (video.parent(), video.file_stem().and_then(|s| s.to_str()))
+    else {
+        return Vec::new();
+    };
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(bool, std::path::PathBuf)> = read
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && mime_for_path(p).is_some_and(is_subtitle_mime))
+        .filter_map(|p| {
+            let sub_stem = p.file_stem()?.to_str()?.to_string();
+            let exact = sub_stem == stem;
+            (exact || sub_stem.starts_with(&format!("{stem}."))).then_some((exact, p))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, p)| p).collect()
+}
 
 /// MIME type for a media file, by extension.
 pub fn mime_for_path(path: &Path) -> Option<&'static str> {
@@ -126,7 +184,20 @@ pub fn local_ip_for(peer: IpAddr) -> Result<IpAddr> {
     Ok(sock.local_addr()?.ip())
 }
 
-type Entries = Arc<Mutex<HashMap<String, Arc<MediaSource>>>>;
+struct Entry {
+    source: Arc<MediaSource>,
+    /// Sent as `CaptionInfo.sec` with the media (Samsung-style subtitle announcement).
+    caption_url: Option<String>,
+}
+
+type Entries = Arc<Mutex<HashMap<String, Arc<Entry>>>>;
+
+/// URLs of a published media file and its subtitle.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub url: String,
+    pub subtitle_url: Option<String>,
+}
 
 pub struct MediaServer {
     port: u16,
@@ -162,15 +233,36 @@ impl MediaServer {
     }
 
     /// Makes `source` reachable and returns its URL as seen from `local_ip`.
-    pub fn publish(&self, source: Arc<MediaSource>, local_ip: IpAddr) -> String {
-        let name = format!("{}.{}", uuid::Uuid::new_v4().simple(), source.extension());
+    pub fn publish(&self, source: Arc<MediaSource>, local_ip: IpAddr) -> Published {
+        let token = uuid::Uuid::new_v4().simple().to_string();
         let host = match local_ip {
             IpAddr::V6(v6) => format!("[{v6}]"),
             v4 => v4.to_string(),
         };
-        let url = format!("http://{host}:{}/m/{name}", self.port);
-        self.entries.lock().insert(name, source);
-        url
+        let url_for = |name: &str| format!("http://{host}:{}/m/{name}", self.port);
+        let mut entries = self.entries.lock();
+        // Same token and base name: some TVs look for the subtitle next to the video URL.
+        let subtitle_url = source.subtitle.as_ref().map(|sub| {
+            let name = format!("{token}.{}", sub.extension());
+            entries.insert(
+                name.clone(),
+                Arc::new(Entry {
+                    source: sub.clone(),
+                    caption_url: None,
+                }),
+            );
+            url_for(&name)
+        });
+        let name = format!("{token}.{}", source.extension());
+        let url = url_for(&name);
+        entries.insert(
+            name,
+            Arc::new(Entry {
+                source,
+                caption_url: subtitle_url.clone(),
+            }),
+        );
+        Published { url, subtitle_url }
     }
 
     /// Stops serving everything published so far.
@@ -277,6 +369,8 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
             .next()
             .and_then(|p| p.strip_prefix("/m/"))
             .and_then(|name| entries.lock().get(name).cloned());
+        let caption_url = source.as_ref().and_then(|e| e.caption_url.clone());
+        let source = source.map(|e| e.source.clone());
         let is_head = method.eq_ignore_ascii_case("HEAD");
         let Some(source) = source.filter(|_| is_head || method.eq_ignore_ascii_case("GET")) else {
             let status = if source_exists(target, entries) {
@@ -313,13 +407,22 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
                 continue;
             }
         };
+        // Subtitles are small documents fetched whole ("Interactive"), media is streamed.
+        let transfer = if is_subtitle_mime(&source.mime) {
+            "Interactive"
+        } else {
+            "Streaming"
+        };
         let mut head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\
-             transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: {DLNA_FEATURES}\r\n\
+             transferMode.dlna.org: {transfer}\r\ncontentFeatures.dlna.org: {DLNA_FEATURES}\r\n\
              Server: corpeti-cast/{} UPnP/1.0 DLNADOC/1.50\r\n",
             source.mime,
             env!("CARGO_PKG_VERSION")
         );
+        if let Some(url) = &caption_url {
+            head.push_str(&format!("CaptionInfo.sec: {url}\r\n"));
+        }
         if let Some(cr) = content_range {
             head.push_str(&format!("Content-Range: {cr}\r\n"));
         }
@@ -444,10 +547,12 @@ mod tests {
             .unwrap();
 
         let server = MediaServer::bind(0).await.unwrap();
-        let url = server.publish(
-            Arc::new(MediaSource::open(&path).unwrap()),
-            "127.0.0.1".parse().unwrap(),
-        );
+        let url = server
+            .publish(
+                Arc::new(MediaSource::open(&path).unwrap()),
+                "127.0.0.1".parse().unwrap(),
+            )
+            .url;
         let path_part = url
             .split_once(&format!(":{}", server.port()))
             .unwrap()
@@ -536,6 +641,92 @@ mod tests {
         )
         .await;
         assert!(h.starts_with("HTTP/1.1 404"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sidecar_subtitles_belong_to_their_video() {
+        let dir =
+            std::env::temp_dir().join(format!("corpeti-subs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "Film.mkv",
+            "Film.srt",
+            "Film.en.srt",
+            "Film.es.forced.ass",
+            "Film 2.srt",
+            "Filmography.srt",
+            "Film.txt",
+            "Other.srt",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let names: Vec<String> = find_sidecar_subtitles(&dir.join("Film.mkv"))
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Film.srt", "Film.en.srt", "Film.es.forced.ass"]);
+        assert!(
+            MediaSource::open(&dir.join("Film.srt")).is_err(),
+            "a subtitle is not playable media"
+        );
+        assert!(MediaSource::open_subtitle(&dir.join("Film.mkv")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subtitles_are_served_next_to_the_video() {
+        let dir =
+            std::env::temp_dir().join(format!("corpeti-subsrv-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v.mp4"), vec![7u8; 1000]).unwrap();
+        std::fs::write(
+            dir.join("v.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        )
+        .unwrap();
+        let src = MediaSource::open(&dir.join("v.mp4"))
+            .unwrap()
+            .with_subtitle(Some(
+                MediaSource::open_subtitle(&dir.join("v.srt")).unwrap(),
+            ));
+        let server = MediaServer::bind(0).await.unwrap();
+        let p = server.publish(Arc::new(src), "127.0.0.1".parse().unwrap());
+        let sub_url = p.subtitle_url.clone().unwrap();
+        assert_eq!(
+            p.url.trim_end_matches(".mp4"),
+            sub_url.trim_end_matches(".srt"),
+            "same base name"
+        );
+        let path = |u: &str| {
+            u.split_once(&format!(":{}", server.port()))
+                .unwrap()
+                .1
+                .to_string()
+        };
+        let (h, _) = raw(
+            server.port(),
+            &format!(
+                "HEAD {} HTTP/1.1\r\nConnection: close\r\n\r\n",
+                path(&p.url)
+            ),
+        )
+        .await;
+        assert!(h.contains(&format!("CaptionInfo.sec: {sub_url}")), "{h}");
+        let (h, body) = raw(
+            server.port(),
+            &format!(
+                "GET {} HTTP/1.1\r\nConnection: close\r\n\r\n",
+                path(&sub_url)
+            ),
+        )
+        .await;
+        assert!(
+            h.contains("Content-Type: text/srt")
+                && h.contains("transferMode.dlna.org: Interactive"),
+            "{h}"
+        );
+        assert!(body.ends_with(b"Hello\n"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

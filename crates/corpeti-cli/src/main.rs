@@ -86,6 +86,8 @@ enum MediaCmd {
     Pause,
     Resume,
     Stop,
+    /// List a file's audio and subtitle tracks and the subtitle files next to it
+    Info { file: PathBuf },
     /// Show what is playing
     Status {
         #[arg(long)]
@@ -228,6 +230,12 @@ enum Commands {
         /// Media player name, IP or id (default: the only one found; see `renderers`)
         #[arg(long)]
         to: Option<String>,
+        /// External subtitle file (default: the first one next to the video, e.g. Movie.en.srt)
+        #[arg(long, conflicts_with = "no_subtitles")]
+        subtitle: Option<PathBuf>,
+        /// Do not send a subtitle file
+        #[arg(long)]
+        no_subtitles: bool,
     },
     /// Control the file playing on the TV: pause | resume | stop | status | seek <[H:]MM:SS> | volume <0-100>
     Media {
@@ -578,11 +586,25 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Play { file, to } => {
+        Commands::Play { file, to, subtitle, no_subtitles } => {
             let path = std::fs::canonicalize(&file).with_context(|| format!("cannot open {}", file.display()))?;
+            let subtitle = match (subtitle, no_subtitles) {
+                (_, true) => Some(String::new()),
+                (Some(s), _) => Some(
+                    std::fs::canonicalize(&s)
+                        .with_context(|| format!("cannot open {}", s.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (None, false) => None,
+            };
             println!("Starting playback (searching for the TV if needed)...");
             let resp = client
-                .request(&DaemonRequest::PlayMedia { path: path.to_string_lossy().into_owned(), renderer: to })
+                .request(&DaemonRequest::PlayMedia {
+                    path: path.to_string_lossy().into_owned(),
+                    renderer: to,
+                    subtitle,
+                })
                 .await?;
             print_response(&resp)?;
         }
@@ -608,6 +630,32 @@ async fn main() -> Result<()> {
                         if let Some(e) = media.error {
                             println!("warning: {e}");
                         }
+                    }
+                    return Ok(());
+                }
+                MediaCmd::Info { file } => {
+                    let path = std::fs::canonicalize(&file).with_context(|| format!("cannot open {}", file.display()))?;
+                    let resp = client
+                        .request(&DaemonRequest::ProbeMedia { path: path.to_string_lossy().into_owned() })
+                        .await?;
+                    let DaemonResponse::MediaProbe { probe } = resp else { return print_response(&resp) };
+                    println!("Length: {}", fmt_media_time(probe.duration_secs));
+                    for t in &probe.tracks {
+                        println!(
+                            "  {:<9} {:<8} {:<5}{}{}{}",
+                            t.kind,
+                            t.codec,
+                            t.language.as_deref().unwrap_or("-"),
+                            t.channels.map(|c| format!(" {c}ch")).unwrap_or_default(),
+                            t.title.as_deref().map(|x| format!(" \"{x}\"")).unwrap_or_default(),
+                            if t.default { " (default)" } else { "" }
+                        );
+                    }
+                    if probe.tracks.is_empty() {
+                        println!("  (install ffprobe to list the tracks inside the file)");
+                    }
+                    for s in &probe.external_subtitles {
+                        println!("  subtitle file: {s}");
                     }
                     return Ok(());
                 }

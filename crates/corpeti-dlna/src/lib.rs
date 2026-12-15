@@ -9,8 +9,11 @@ pub mod renderer;
 pub mod server;
 pub mod xml;
 
-pub use renderer::{MediaInfo, Position, Renderer, TransportState, discover};
-pub use server::{DEFAULT_MEDIA_PORT, MediaServer, MediaSource, local_ip_for, mime_for_path};
+pub use renderer::{MediaInfo, Position, Renderer, SubtitleInfo, TransportState, discover};
+pub use server::{
+    DEFAULT_MEDIA_PORT, MediaServer, MediaSource, Published, find_sidecar_subtitles, local_ip_for,
+    mime_for_path,
+};
 
 use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
@@ -83,9 +86,18 @@ impl MediaCaster {
         let media_title = source.title.clone();
         let mime = source.mime.clone();
         let size = source.size;
-        let url = self.server.publish(Arc::new(source), local_ip);
+        let subtitle = source
+            .subtitle
+            .as_ref()
+            .map(|s| (s.mime.clone(), s.extension().to_string(), s.title.clone()));
+        let published = self.server.publish(Arc::new(source), local_ip);
+        let url = published.url;
         info!(
-            "Casting '{media_title}' ({mime}, {size} bytes) to {} via {url}",
+            "Casting '{media_title}' ({mime}, {size} bytes{}) to {} via {url}",
+            subtitle
+                .as_ref()
+                .map(|s| format!(", subtitles {}", s.2))
+                .unwrap_or_default(),
             renderer.name
         );
         let media = MediaInfo {
@@ -93,6 +105,10 @@ impl MediaCaster {
             title: media_title.clone(),
             mime: mime.clone(),
             size: Some(size),
+            subtitle: published
+                .subtitle_url
+                .zip(subtitle)
+                .map(|(url, (mime, format, _))| SubtitleInfo { url, mime, format }),
         };
         if let Err(e) = renderer.load_and_play(&media).await {
             self.server.clear();

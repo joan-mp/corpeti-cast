@@ -5,7 +5,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use corpeti_core::dlna::{
     self, DEFAULT_MEDIA_PORT, MediaCaster, MediaSource, MediaStatus, Renderer,
 };
-use corpeti_core::{MediaAction, SessionState};
+use corpeti_core::{MediaAction, MediaProbe, MediaTrack, SessionState};
 use parking_lot::RwLock;
 use std::net::IpAddr;
 use std::path::Path;
@@ -58,12 +58,22 @@ impl MediaService {
         engine: &CastEngine,
         path: &str,
         query: Option<&str>,
+        subtitle: Option<&str>,
     ) -> Result<String> {
         let path = Path::new(path);
         if !path.is_absolute() {
             bail!("media path must be absolute: {}", path.display());
         }
-        let source = MediaSource::open(path)?;
+        let sub_path = match subtitle.map(str::trim) {
+            None => dlna::find_sidecar_subtitles(path).into_iter().next(),
+            Some("") => None,
+            Some(p) => Some(std::path::PathBuf::from(p)),
+        };
+        let sub = match &sub_path {
+            Some(p) => Some(MediaSource::open_subtitle(p)?),
+            None => None,
+        };
+        let source = MediaSource::open(path)?.with_subtitle(sub);
         let renderer = self.resolve(query, &source.mime).await?;
         // Playing a file replaces Screen Share on that TV; end the Miracast session cleanly.
         let mut note = String::new();
@@ -84,7 +94,13 @@ impl MediaService {
             .play(renderer, source)
             .await
             .with_context(|| format!("{name} did not start playback"))?;
-        Ok(format!("Playing '{title}' on {name}{note}"))
+        let subs = sub_path
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| format!(" with subtitles {}", n.to_string_lossy()))
+            })
+            .unwrap_or_default();
+        Ok(format!("Playing '{title}' on {name}{subs}{note}"))
     }
 
     pub async fn control(&self, action: MediaAction) -> Result<String> {
@@ -110,6 +126,73 @@ impl MediaService {
             None => MediaStatus::default(),
         }
     }
+}
+
+/// External subtitle files next to `path` and, when ffprobe is installed, the
+/// audio/subtitle tracks inside it.
+pub async fn probe(path: &str) -> Result<MediaProbe> {
+    let path = Path::new(path);
+    if !path.is_file() {
+        bail!("{} is not a file", path.display());
+    }
+    let external_subtitles = dlna::find_sidecar_subtitles(path)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let out = tokio::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_streams",
+            "-show_format",
+        ])
+        .arg(path)
+        .output()
+        .await;
+    let (tracks, duration_secs) = match out {
+        Ok(o) if o.status.success() => parse_ffprobe(&o.stdout),
+        _ => (Vec::new(), None),
+    };
+    Ok(MediaProbe {
+        external_subtitles,
+        tracks,
+        duration_secs,
+    })
+}
+
+fn parse_ffprobe(json: &[u8]) -> (Vec<MediaTrack>, Option<u64>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return (Vec::new(), None);
+    };
+    let tag = |s: &serde_json::Value, k: &str| {
+        s.get("tags")
+            .and_then(|t| t.get(k))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    let tracks = v["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let kind = s["codec_type"].as_str()?;
+            (kind == "audio" || kind == "subtitle").then(|| MediaTrack {
+                kind: kind.to_string(),
+                codec: s["codec_name"].as_str().unwrap_or("?").to_string(),
+                language: tag(s, "language").filter(|l| l != "und"),
+                title: tag(s, "title"),
+                channels: s["channels"].as_u64().map(|c| c as u32),
+                default: s["disposition"]["default"].as_u64() == Some(1),
+            })
+        })
+        .collect();
+    let duration = v["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .map(|d| d as u64);
+    (tracks, duration)
 }
 
 /// Picks a renderer by id, IP or case-insensitive name fragment; with no query,
@@ -225,6 +308,27 @@ mod tests {
             tv
         );
         assert!(select_renderer(&both, Some("kitchen"), "video/mp4").is_none());
+    }
+
+    #[test]
+    fn ffprobe_tracks() {
+        let json = br#"{"streams":[
+            {"codec_type":"video","codec_name":"hevc"},
+            {"codec_type":"audio","codec_name":"eac3","channels":6,"disposition":{"default":1},"tags":{"language":"eng","title":"Surround"}},
+            {"codec_type":"audio","codec_name":"aac","channels":2,"disposition":{"default":0},"tags":{"language":"spa"}},
+            {"codec_type":"subtitle","codec_name":"subrip","disposition":{"default":0},"tags":{"language":"und"}}
+        ],"format":{"duration":"5423.712"}}"#;
+        let (tracks, dur) = parse_ffprobe(json);
+        assert_eq!(dur, Some(5423));
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].codec, "eac3");
+        assert_eq!((tracks[0].channels, tracks[0].default), (Some(6), true));
+        assert_eq!(tracks[1].language.as_deref(), Some("spa"));
+        assert_eq!(
+            (tracks[2].kind.as_str(), tracks[2].language.as_ref()),
+            ("subtitle", None)
+        );
+        assert_eq!(parse_ffprobe(b"garbage"), (Vec::new(), None));
     }
 
     #[test]

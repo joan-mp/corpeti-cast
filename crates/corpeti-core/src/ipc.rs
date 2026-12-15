@@ -49,9 +49,37 @@ pub enum DaemonRequest {
     PlayMedia {
         path: String,
         renderer: Option<String>,
+        /// External subtitle file: None = the first one found next to the video,
+        /// Some("") = none, Some(path) = that file.
+        #[serde(default)]
+        subtitle: Option<String>,
     },
+    /// Lists a file's audio/subtitle tracks and the subtitle files next to it.
+    ProbeMedia { path: String },
     MediaControl { action: MediaAction },
     GetMediaStatus,
+}
+
+/// One audio or subtitle track inside a media file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTrack {
+    /// "audio" or "subtitle".
+    pub kind: String,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub channels: Option<u32>,
+    pub default: bool,
+}
+
+/// What a media file contains, for choosing subtitles before playing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbe {
+    /// Subtitle files next to the video, best match first.
+    pub external_subtitles: Vec<String>,
+    /// Tracks inside the file (empty when ffprobe is not installed).
+    pub tracks: Vec<MediaTrack>,
+    pub duration_secs: Option<u64>,
 }
 
 /// Control of the media playing on a renderer.
@@ -134,6 +162,9 @@ pub enum DaemonResponse {
     },
     MediaStatus {
         media: MediaStatus,
+    },
+    MediaProbe {
+        probe: MediaProbe,
     },
     Error {
         message: String,

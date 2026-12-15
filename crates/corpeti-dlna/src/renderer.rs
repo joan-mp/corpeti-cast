@@ -290,6 +290,16 @@ pub struct MediaInfo {
     pub title: String,
     pub mime: String,
     pub size: Option<u64>,
+    pub subtitle: Option<SubtitleInfo>,
+}
+
+/// An external subtitle file the renderer can fetch.
+#[derive(Debug, Clone)]
+pub struct SubtitleInfo {
+    pub url: String,
+    pub mime: String,
+    /// File extension (`srt`, `vtt`, `ass`, ...).
+    pub format: String,
 }
 
 /// DLNA flags: streaming transfer, byte seek (OP=01), DLNA 1.5.
@@ -307,19 +317,48 @@ pub fn didl_lite(media: &MediaInfo) -> String {
         .size
         .map(|s| format!(" size=\"{s}\""))
         .unwrap_or_default();
+    // External subtitles: there is no single DLNA standard, so announce them every way
+    // renderers are known to look for them: a second <res>, Samsung's sec:CaptionInfo(Ex)
+    // and PacketVideo's pv:subtitleFileUri (as attributes of the media <res> and elements).
+    let (res_attrs, subs) = match &media.subtitle {
+        None => (String::new(), String::new()),
+        Some(sub) => {
+            let url = xml::escape(&sub.url);
+            let fmt = xml::escape(&sub.format);
+            let upper = fmt.to_ascii_uppercase();
+            (
+                format!(r#" pv:subtitleFileUri="{url}" pv:subtitleFileType="{upper}""#),
+                format!(
+                    concat!(
+                        r#"<res protocolInfo="http-get:*:{mime}:*">{url}</res>"#,
+                        r#"<sec:CaptionInfoEx sec:type="{fmt}">{url}</sec:CaptionInfoEx>"#,
+                        r#"<sec:CaptionInfo sec:type="{fmt}">{url}</sec:CaptionInfo>"#,
+                        r#"<pv:subtitleFileUri>{url}</pv:subtitleFileUri><pv:subtitleFileType>{upper}</pv:subtitleFileType>"#
+                    ),
+                    mime = xml::escape(&sub.mime),
+                    url = url,
+                    fmt = fmt,
+                    upper = upper,
+                ),
+            )
+        }
+    };
     format!(
         concat!(
             r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
-            r#"xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">"#,
+            r#"xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/" "#,
+            r#"xmlns:sec="http://www.sec.co.kr/" xmlns:pv="http://www.pv.com/pvns/">"#,
             r#"<item id="corpeti-0" parentID="-1" restricted="1"><dc:title>{title}</dc:title><upnp:class>{class}</upnp:class>"#,
-            r#"<res protocolInfo="http-get:*:{mime}:{features}"{size}>{url}</res></item></DIDL-Lite>"#
+            r#"<res protocolInfo="http-get:*:{mime}:{features}"{size}{res_attrs}>{url}</res>{subs}</item></DIDL-Lite>"#
         ),
         title = xml::escape(&media.title),
         class = class,
         mime = xml::escape(&media.mime),
         features = DLNA_FEATURES,
         size = size,
+        res_attrs = res_attrs,
         url = xml::escape(&media.url),
+        subs = subs,
     )
 }
 
@@ -610,6 +649,7 @@ mod tests {
             title: "Tom & Jerry <S01>".into(),
             mime: "video/x-matroska".into(),
             size: Some(1234),
+            subtitle: None,
         };
         let didl = didl_lite(&media);
         assert!(didl.contains("<dc:title>Tom &amp; Jerry &lt;S01&gt;</dc:title>"));
@@ -630,6 +670,33 @@ mod tests {
         );
         // The renderer unescapes the argument once and gets the DIDL document back.
         assert_eq!(xml::text(&env, "CurrentURIMetaData").unwrap(), didl);
+    }
+
+    #[test]
+    fn subtitles_are_announced_every_known_way() {
+        let media = MediaInfo {
+            url: "http://h:1/m/t.mkv".into(),
+            title: "Film".into(),
+            mime: "video/x-matroska".into(),
+            size: None,
+            subtitle: Some(SubtitleInfo {
+                url: "http://h:1/m/t.srt".into(),
+                mime: "text/srt".into(),
+                format: "srt".into(),
+            }),
+        };
+        let didl = didl_lite(&media);
+        for part in [
+            r#"pv:subtitleFileUri="http://h:1/m/t.srt" pv:subtitleFileType="SRT">http://h:1/m/t.mkv</res>"#,
+            r#"<res protocolInfo="http-get:*:text/srt:*">http://h:1/m/t.srt</res>"#,
+            r#"<sec:CaptionInfoEx sec:type="srt">http://h:1/m/t.srt</sec:CaptionInfoEx>"#,
+            "<pv:subtitleFileUri>http://h:1/m/t.srt</pv:subtitleFileUri>",
+            r#"xmlns:sec="http://www.sec.co.kr/" xmlns:pv="http://www.pv.com/pvns/""#,
+        ] {
+            assert!(didl.contains(part), "missing {part}");
+        }
+        // The media <res> comes first: renderers play the first resource they support.
+        assert!(didl.find("t.mkv</res>").unwrap() < didl.find("t.srt</res>").unwrap());
     }
 
     #[test]
