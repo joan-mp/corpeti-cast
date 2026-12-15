@@ -341,6 +341,7 @@ fun CastScreen(
             Spacer(Modifier.height(20.dp))
             PlayFileSection(mediaState, mediaActions, scanning)
             Spacer(Modifier.height(16.dp))
+            BoostStreamSection(mediaState, mediaActions)
         }
     }
 

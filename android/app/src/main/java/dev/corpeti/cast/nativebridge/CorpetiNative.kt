@@ -61,6 +61,9 @@ data class MediaRenderer(
 
     val playsVideo: Boolean get() = plays("video/")
 
+    /** A Google Cast receiver (Chromecast, Google TV...), as opposed to a DLNA/UPnP renderer. */
+    val isChromecast: Boolean get() = protocol == "chromecast"
+
     /** "Plays video, music and photos" (prefixed with "Chromecast · " for Cast receivers) */
     val capabilities: String
         get() {
@@ -74,9 +77,20 @@ data class MediaRenderer(
                 1 -> "Plays ${kinds[0]}"
                 else -> "Plays " + kinds.dropLast(1).joinToString(", ") + " and " + kinds.last()
             }
-            return if (protocol == "chromecast") "Chromecast · $base" else base
+            return if (isChromecast) "Chromecast · $base" else base
         }
 }
+
+/** A Chromecast that another app is casting a boostable stream to (not boosted yet). */
+data class BoostableStream(
+    val rendererId: String,
+    val rendererName: String,
+    val title: String?,
+    /** What the Chromecast decodes now, when it says (e.g. "1280x720"). */
+    val currentResolution: String?,
+    /** The best quality the stream offers (e.g. "1920x1080"). */
+    val bestResolution: String,
+)
 
 /** What a media player is doing with the file we sent it. */
 data class MediaPlayback(
@@ -309,6 +323,12 @@ object CorpetiNative {
     external fun nativeMediaStatusJson(): String
 
     @JvmStatic
+    external fun nativeBoostChromecast(rendererJson: String): String
+
+    @JvmStatic
+    external fun nativeBoostableJson(renderersJson: String): String
+
+    @JvmStatic
     external fun nativeMimeForName(name: String): String
 
     fun scanRenderers(timeoutMs: Int = 3000): List<MediaRenderer> {
@@ -323,6 +343,23 @@ object CorpetiNative {
                 sinkMimes = (0 until (mimes?.length() ?: 0)).map { mimes!!.getString(it) },
                 json = o.toString(),
                 protocol = o.optString("protocol", "dlna"),
+            )
+        }
+    }
+
+    /** Which of [renderers] can be boosted now. Blocks a few seconds: call off the main thread. */
+    fun boostableStreams(renderers: List<MediaRenderer>): List<BoostableStream> {
+        val input = JSONArray().apply { renderers.forEach { put(JSONObject(it.json)) } }
+        val arr = JSONArray(nativeBoostableJson(input.toString()))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            fun str(k: String) = if (o.isNull(k) || !o.has(k)) null else o.optString(k).ifBlank { null }
+            BoostableStream(
+                rendererId = o.optString("renderer_id"),
+                rendererName = o.optString("renderer_name"),
+                title = str("title"),
+                currentResolution = str("current_resolution"),
+                bestResolution = o.optString("best_resolution"),
             )
         }
     }

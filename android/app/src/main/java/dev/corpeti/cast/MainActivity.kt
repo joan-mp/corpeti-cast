@@ -18,7 +18,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 import dev.corpeti.cast.data.CastSettings
 import dev.corpeti.cast.data.CastSettingsStore
 import dev.corpeti.cast.discovery.TvDiscoveryManager
@@ -94,6 +97,11 @@ class MainActivity : ComponentActivity() {
         settings = settingsStore.load()
         discovery = TvDiscoveryManager(this, lifecycleScope)
 
+        // Show "Boost" only for streams that can be boosted: check while the app is visible.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { MediaCastController.watchBoostable() }
+        }
+
         setContent {
             CorpetiCastTheme {
                 val castState by CastForegroundService.state.collectAsState()
@@ -102,6 +110,9 @@ class MainActivity : ComponentActivity() {
                 val renderers by MediaCastController.renderers.collectAsState()
                 val playback by MediaCastController.playback.collectAsState()
                 val mediaError by MediaCastController.error.collectAsState()
+                val mediaBoostingId by MediaCastController.boostingId.collectAsState()
+                val mediaBoostable by MediaCastController.boostable.collectAsState()
+                val mediaBoostError by MediaCastController.boostError.collectAsState()
                 val selectedRenderer = defaultRenderer(renderers, devices.firstOrNull { it.id == selectedDeviceId }?.ip)
 
                 LaunchedEffect(renderers, pendingMedia) {
@@ -157,6 +168,9 @@ class MainActivity : ComponentActivity() {
                         selectedRenderer = selectedRenderer,
                         pending = pendingMedia,
                         error = localMediaError ?: mediaError,
+                        boostingId = mediaBoostingId,
+                        boostable = mediaBoostable,
+                        boostError = mediaBoostError,
                     ),
                     mediaActions = remember {
                         MediaActions(
@@ -175,6 +189,18 @@ class MainActivity : ComponentActivity() {
                             // Subtitle MIME types are inconsistent (text/plain, application/x-subrip...).
                             onChooseSubtitles = { pickSubtitleLauncher.launch(arrayOf("*/*")) },
                             onRemoveSubtitles = { MediaCastController.changeSubtitle(this@MainActivity, null) },
+                            onBoostChromecast = { r ->
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(
+                                        this@MainActivity,
+                                        Manifest.permission.POST_NOTIFICATIONS,
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                MediaCastController.boost(this@MainActivity, r)
+                            },
+                            onDismissBoostError = { MediaCastController.clearBoostError() },
                             onDismissError = {
                                 localMediaError = null
                                 MediaCastController.clearError()

@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.corpeti.cast.R
+import dev.corpeti.cast.nativebridge.BoostableStream
 import dev.corpeti.cast.nativebridge.MediaPlayback
 import dev.corpeti.cast.nativebridge.MediaRenderer
 import dev.corpeti.cast.service.PickedMedia
@@ -52,6 +53,11 @@ data class MediaUiState(
     val selectedRenderer: MediaRenderer? = null,
     val pending: PickedMedia? = null,
     val error: String? = null,
+    /** Id of the Chromecast being boosted right now, if any. */
+    val boostingId: String? = null,
+    /** Chromecasts another app is casting a stream to that a boost would improve. */
+    val boostable: List<BoostableStream> = emptyList(),
+    val boostError: String? = null,
 )
 
 class MediaActions(
@@ -65,6 +71,8 @@ class MediaActions(
     val onSeek: (Long) -> Unit = {},
     val onChooseSubtitles: () -> Unit = {},
     val onRemoveSubtitles: () -> Unit = {},
+    val onBoostChromecast: (MediaRenderer) -> Unit = {},
+    val onDismissBoostError: () -> Unit = {},
     val onDismissError: () -> Unit = {},
 )
 
@@ -93,6 +101,7 @@ fun NowPlayingCard(pb: MediaPlayback, actions: MediaActions) {
     val starting = pb.state == null || pb.state == "transitioning" || pb.state == "stopped" ||
         pb.state == "no_media_present" || pb.state == "unknown"
     val isVideo = pb.mime?.startsWith("video/") == true
+    val isStream = pb.mime?.contains("mpegurl", ignoreCase = true) == true
     CardSurface {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -115,6 +124,7 @@ fun NowPlayingCard(pb: MediaPlayback, actions: MediaActions) {
                             pb.error != null -> "$where is not answering"
                             pb.state == "paused" -> "Paused on $where"
                             starting -> "Starting on $where…"
+                            isStream && pb.durationSecs == null -> "Live on $where"
                             else -> "Playing on $where"
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -321,4 +331,87 @@ fun PlayFileSection(state: MediaUiState, actions: MediaActions, scanning: Boolea
             }
         }
     }
+}
+
+/**
+ * Boosts what another app (3Cat, live TV...) is casting to a Chromecast: the Chromecast is
+ * locked to the best quality the stream offers. Shown only while there is such a stream
+ * that is not boosted yet (or a boost is running or just failed).
+ */
+@Composable
+fun BoostStreamSection(state: MediaUiState, actions: MediaActions) {
+    val chromecasts = state.renderers.filter { it.isChromecast && it.playsVideo }
+    val boostingRenderer = chromecasts.firstOrNull { it.id == state.boostingId }
+    val rows = state.boostable.mapNotNull { b -> chromecasts.firstOrNull { it.id == b.rendererId }?.let { it to b } }
+    if (rows.isEmpty() && boostingRenderer == null && state.boostError == null) return
+    Text(
+        text = "BOOST A STREAM",
+        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.8.sp, fontWeight = FontWeight.Medium),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    CardSurface {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Text(
+                text = "Plays what another app is casting at the best quality the stream offers.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            boostingRenderer?.takeIf { r -> rows.none { it.first.id == r.id } }?.let { r ->
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {},
+                    enabled = false,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Boosting ${r.name} stream…")
+                }
+            }
+            rows.forEach { (r, b) ->
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { actions.onBoostChromecast(r) },
+                    enabled = state.boostingId == null,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    if (state.boostingId == r.id) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Boosting ${r.name} stream…")
+                    } else {
+                        Text("Boost ${r.name} stream")
+                    }
+                }
+                Text(
+                    text = listOfNotNull(
+                        b.title,
+                        b.currentResolution?.let { "now $it" },
+                        "best ${b.bestResolution}",
+                    ).joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, start = 2.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            state.boostError?.let { err ->
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = actions.onDismissBoostError) { Text("Dismiss") }
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(16.dp))
 }

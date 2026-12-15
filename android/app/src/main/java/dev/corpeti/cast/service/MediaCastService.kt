@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.corpeti.cast.MainActivity
 import dev.corpeti.cast.R
+import dev.corpeti.cast.nativebridge.BoostableStream
 import dev.corpeti.cast.nativebridge.CorpetiNative
 import dev.corpeti.cast.nativebridge.MediaPlayback
 import dev.corpeti.cast.nativebridge.MediaRenderer
@@ -32,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** A file picked or shared to the app, waiting to be played. */
@@ -44,6 +46,7 @@ data class PickedMedia(val uri: Uri, val name: String, val mime: String)
  */
 object MediaCastController {
     private const val TAG = "MediaCast"
+    private const val BOOSTABLE_POLL_MS = 6_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -56,6 +59,37 @@ object MediaCastController {
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
+
+    /** Id of the Chromecast being boosted right now, if any. */
+    private val _boostingId = MutableStateFlow<String?>(null)
+    val boostingId: StateFlow<String?> = _boostingId.asStateFlow()
+
+    /** Chromecasts another app is casting a boostable stream to; see [watchBoostable]. */
+    private val _boostable = MutableStateFlow<List<BoostableStream>>(emptyList())
+    val boostable: StateFlow<List<BoostableStream>> = _boostable.asStateFlow()
+
+    /**
+     * Keeps [boostable] current while the caller is active (the app on screen): checks the
+     * known video Chromecasts every few seconds.
+     */
+    suspend fun watchBoostable() = withContext(Dispatchers.IO) {
+        while (isActive) {
+            val chromecasts = renderers.value.filter { it.isChromecast && it.playsVideo }
+            val found = if (chromecasts.isEmpty()) emptyList()
+            else runCatching { CorpetiNative.boostableStreams(chromecasts) }.getOrDefault(emptyList())
+            // A boost started meanwhile: don't bring its button back.
+            _boostable.value = found.filter { it.rendererId != _boostingId.value }
+            delay(BOOSTABLE_POLL_MS)
+        }
+    }
+
+    /** Why the last boost failed; shown in the boost section, apart from file playback errors. */
+    private val _boostError = MutableStateFlow<String?>(null)
+    val boostError: StateFlow<String?> = _boostError.asStateFlow()
+
+    fun clearBoostError() {
+        _boostError.value = null
+    }
 
     /** The file playing now, to restart it with other subtitles. */
     var current: PickedMedia? = null
@@ -97,6 +131,55 @@ object MediaCastController {
 
     fun clearError() {
         _error.value = null
+    }
+
+    /**
+     * Inspects whatever HLS stream is currently playing on [renderer] (e.g. from 3Cat or
+     * another live TV app), locks it to the best quality it offers via the Rust LAN proxy,
+     * and keeps the proxy alive in [MediaCastService] even when the screen turns off.
+     */
+    fun boost(context: Context, renderer: MediaRenderer) {
+        val app = context.applicationContext
+        _boostError.value = null
+        _boostingId.value = renderer.id
+        _playback.value = MediaPlayback(
+            active = true,
+            rendererId = renderer.id,
+            rendererName = renderer.name,
+            title = "Boosting stream…",
+            mime = "application/x-mpegurl",
+            state = "transitioning",
+            positionSecs = null,
+            durationSecs = null,
+            volume = null,
+            subtitle = null,
+            error = null,
+        )
+        ContextCompat.startForegroundService(app, Intent(app, MediaCastService::class.java))
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            stopScreenCastTo(app, renderer.ip)
+            val json = runCatching {
+                CorpetiNative.nativeBoostChromecast(renderer.json)
+            }.getOrDefault("")
+            _boostingId.value = null
+            if (json.isBlank()) {
+                _boostError.value = CorpetiNative.nativeGetLastError()
+                    .ifBlank { "Could not boost stream on ${renderer.name}" }
+                finish(app)
+                return@launch
+            }
+            _boostable.value = _boostable.value.filter { it.rendererId != renderer.id }
+            if (!isActive) {
+                CorpetiNative.nativeMediaControl("stop", 0)
+                finish(app)
+                return@launch
+            }
+            current = null
+            currentRenderer = renderer
+            currentSubtitle = null
+            poll(app, resumeAt = null, isImage = false)
+        }
     }
 
     /**
@@ -225,6 +308,7 @@ object MediaCastController {
 
     private fun finish(app: Context) {
         _playback.value = null
+        _boostingId.value = null
         current = null
         currentRenderer = null
         currentSubtitle = null
