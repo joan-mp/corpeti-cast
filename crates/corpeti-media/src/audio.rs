@@ -57,6 +57,11 @@ fn mode_to_u8(m: AudioRoutingMode) -> u8 {
     }
 }
 
+/// Returns true when GStreamer's `opusenc` plugin is available (used for Chromecast Cast Streaming audio).
+pub fn has_opus_encoder() -> bool {
+    GstDyn::global().is_ok_and(|gst| gst.has_element("opusenc"))
+}
+
 /// Removes any leftover `corpeti_cast_*` virtual sinks from a previous crashed/killed session
 /// so stale TV entries never linger in the system volume picker.
 pub fn cleanup_stale_virtual_sinks() {
@@ -234,6 +239,23 @@ impl AudioRouterHandle {
                                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
                                     }
                                 }
+                                AudioCodec::Opus48k => {
+                                    let aframe = AudioCaptureFrame {
+                                        codec: AudioCodec::Opus48k,
+                                        data,
+                                        pts_90k,
+                                        samples_per_channel: 480, // 10 ms @ 48 kHz = 480 samples
+                                    };
+                                    match tx.try_send(aframe) {
+                                        Ok(()) => {}
+                                        Err(crossbeam_channel::TrySendError::Full(f)) => {
+                                            w_drops.fetch_add(1, Ordering::Relaxed);
+                                            let _ = rx_for_drop.try_recv();
+                                            let _ = tx.try_send(f);
+                                        }
+                                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+                                    }
+                                }
                             }
                         }
                         None => {
@@ -360,6 +382,11 @@ fn build_audio_pipeline(sink_name: &str, codec: AudioCodec, synthetic: bool, gst
             };
             format!(
                 "{src} ! audioconvert ! {aac_enc} ! aacparse ! audio/mpeg,stream-format=adts ! appsink name=asink sync=false drop=false max-buffers=64 emit-signals=false"
+            )
+        }
+        AudioCodec::Opus48k => {
+            format!(
+                "{src} ! audioconvert ! audioresample ! opusenc bitrate=128000 frame-size=10 inband-fec=true ! audio/x-opus ! appsink name=asink sync=false drop=false max-buffers=64 emit-signals=false"
             )
         }
     }

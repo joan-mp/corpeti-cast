@@ -379,6 +379,7 @@ impl fmt::Display for NegotiatedAudio {
         match self.codec {
             AudioCodec::Lpcm48k => write!(f, "LPCM 48kHz 16-bit 2ch (0ms)"),
             AudioCodec::AacLc48k => write!(f, "AAC-LC 48kHz 2ch"),
+            AudioCodec::Opus48k => write!(f, "Opus 48kHz 2ch"),
         }
     }
 }

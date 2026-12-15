@@ -32,6 +32,8 @@ install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/m
     "${STAGE}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/metadata.json"
 install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js" \
     "${STAGE}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/extension.js"
+install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css" \
+    "${STAGE}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/stylesheet.css"
 
 install -Dm644 "${ROOT_DIR}/LICENSE-MIT" "${STAGE}/usr/share/doc/corpeti-cast/LICENSE-MIT"
 install -Dm644 "${ROOT_DIR}/LICENSE-APACHE" "${STAGE}/usr/share/doc/corpeti-cast/LICENSE-APACHE"

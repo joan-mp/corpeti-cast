@@ -60,6 +60,8 @@ package() {
         "${pkgdir}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/metadata.json"
     install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
         "${pkgdir}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/extension.js"
+    install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css \
+        "${pkgdir}/usr/share/gnome-shell/extensions/corpeti-cast@corpeti.dev/stylesheet.css"
 
     install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
     install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"

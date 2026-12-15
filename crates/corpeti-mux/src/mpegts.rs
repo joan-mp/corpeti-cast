@@ -440,6 +440,9 @@ impl MpegTsMuxer {
                     section.push(0xF0);
                     section.push(0x00);
                 }
+                AudioCodec::Opus48k => {
+                    // Opus is carried in Cast Streaming RTP rather than WFD MPEG-TS.
+                }
             }
         }
 

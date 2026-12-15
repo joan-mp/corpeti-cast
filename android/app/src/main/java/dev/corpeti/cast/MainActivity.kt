@@ -330,6 +330,7 @@ class MainActivity : ComponentActivity() {
             putExtra(CastForegroundService.EXTRA_RESULT_DATA, data)
             putExtra(CastForegroundService.EXTRA_TARGET_IP, target.ip)
             putExtra(CastForegroundService.EXTRA_MICE_PORT, target.port)
+            putExtra(CastForegroundService.EXTRA_PROTOCOL, target.protocol)
             putExtra(CastForegroundService.EXTRA_DEVICE_NAME, target.name)
             putExtra(CastForegroundService.EXTRA_WIDTH, settings.resolution.width)
             putExtra(CastForegroundService.EXTRA_HEIGHT, settings.resolution.height)

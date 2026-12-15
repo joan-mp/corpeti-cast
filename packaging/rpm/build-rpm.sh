@@ -53,6 +53,7 @@ install -Dm644 "${ROOT_DIR}/packaging/corpeti-cast.svg" %{buildroot}%{_datadir}/
 install -Dm644 "${ROOT_DIR}/packaging/corpeti-castd.system.service" %{buildroot}%{_prefix}/lib/systemd/user/corpeti-castd.service
 install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/metadata.json" %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/metadata.json
 install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js" %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/extension.js
+install -Dm644 "${ROOT_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css" %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/stylesheet.css
 install -Dm644 "${ROOT_DIR}/LICENSE-MIT" %{buildroot}%{_datadir}/licenses/corpeti-cast/LICENSE-MIT
 install -Dm644 "${ROOT_DIR}/LICENSE-APACHE" %{buildroot}%{_datadir}/licenses/corpeti-cast/LICENSE-APACHE
 

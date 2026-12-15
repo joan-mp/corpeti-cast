@@ -77,6 +77,7 @@ class CastForegroundService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_TARGET_IP = "target_ip"
         const val EXTRA_MICE_PORT = "mice_port"
+        const val EXTRA_PROTOCOL = "protocol"
         const val EXTRA_DEVICE_NAME = "device_name"
         const val EXTRA_WIDTH = "width"
         const val EXTRA_HEIGHT = "height"
@@ -147,15 +148,17 @@ class CastForegroundService : Service() {
                 }
                 val targetIp = intent.getStringExtra(EXTRA_TARGET_IP).orEmpty()
                 val micePort = intent.getIntExtra(EXTRA_MICE_PORT, 7250)
+                val protocol = intent.getStringExtra(EXTRA_PROTOCOL)
+                    ?: if (micePort == 8009) "chromecast" else "miracast"
                 val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty().ifBlank { targetIp }
                 val reqWidth = intent.getIntExtra(EXTRA_WIDTH, 1920)
                 val reqHeight = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 val reqFps = intent.getIntExtra(EXTRA_FPS, 60)
                 val useHevc = intent.getBooleanExtra(EXTRA_HEVC, false)
                 val useCompatEncoder = intent.getBooleanExtra(EXTRA_COMPAT_ENCODER, false)
-                val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 6)
-                val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 100)
-                val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "normal"
+                val bitrateMbps = intent.getIntExtra(EXTRA_BITRATE_MBPS, 18)
+                val playoutMs = intent.getIntExtra(EXTRA_PLAYOUT_MS, 20)
+                val sinkLatency = intent.getStringExtra(EXTRA_SINK_LATENCY) ?: "low"
                 val includeAudio = intent.getBooleanExtra(EXTRA_INCLUDE_AUDIO, true)
                 val audioAac = intent.getBooleanExtra(EXTRA_AUDIO_AAC, false)
 
@@ -180,6 +183,7 @@ class CastForegroundService : Service() {
                     resultData = resultData,
                     targetIp = targetIp,
                     micePort = micePort,
+                    protocol = protocol,
                     deviceName = deviceName,
                     reqWidth = reqWidth,
                     reqHeight = reqHeight,
@@ -207,6 +211,7 @@ class CastForegroundService : Service() {
         resultData: Intent,
         targetIp: String,
         micePort: Int,
+        protocol: String,
         deviceName: String,
         reqWidth: Int,
         reqHeight: Int,
@@ -219,8 +224,12 @@ class CastForegroundService : Service() {
         includeAudio: Boolean,
         preferAac: Boolean,
     ) {
+        val isChromecast = protocol == "chromecast"
         running.set(true)
-        _state.value = CastUiState.Connecting(deviceName, "Negotiating Miracast (WFD)…")
+        _state.value = CastUiState.Connecting(
+            deviceName,
+            if (isChromecast) "Connecting to Chromecast…" else "Negotiating Miracast (WFD)…",
+        )
         CorpetiCastTileService.requestUpdate(this)
 
         val projMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -262,20 +271,36 @@ class CastForegroundService : Service() {
                 } else {
                     reqFps
                 }
-                val handle = CorpetiNative.nativeStartSession(
-                    targetIp = targetIp,
-                    micePort = micePort,
-                    deviceName = friendlyName,
-                    width = reqWidth,
-                    height = reqHeight,
-                    fps = effectiveReqFps,
-                    videoHevc = useHevc,
-                    bitrateKbps = bitrateMbps * 1000,
-                    playoutDelayMs = playoutMs,
-                    sinkLatencyMode = sinkLatency,
-                    audioEnabled = wantAudio,
-                    audioAac = preferAac,
-                )
+                // Cap Chromecast encoder peaks at 10 Mbps (matching Linux) so motion spikes stay
+                // inside Chromecast Ultra's 20 ms playout window while Miracast gets full bitrate.
+                val effectiveBitrateMbps = if (isChromecast) bitrateMbps.coerceAtMost(10) else bitrateMbps
+                val handle = if (isChromecast) {
+                    CorpetiNative.nativeStartChromecastSession(
+                        targetIp = targetIp,
+                        castPort = micePort,
+                        width = reqWidth,
+                        height = reqHeight,
+                        fps = effectiveReqFps,
+                        bitrateKbps = effectiveBitrateMbps * 1000,
+                        playoutDelayMs = playoutMs,
+                        audioEnabled = wantAudio,
+                    )
+                } else {
+                    CorpetiNative.nativeStartSession(
+                        targetIp = targetIp,
+                        micePort = micePort,
+                        deviceName = friendlyName,
+                        width = reqWidth,
+                        height = reqHeight,
+                        fps = effectiveReqFps,
+                        videoHevc = useHevc,
+                        bitrateKbps = effectiveBitrateMbps * 1000,
+                        playoutDelayMs = playoutMs,
+                        sinkLatencyMode = sinkLatency,
+                        audioEnabled = wantAudio,
+                        audioAac = preferAac,
+                    )
+                }
                 if (handle == 0L || !running.get()) {
                     val err = CorpetiNative.nativeGetLastError().ifBlank { "Connection to $deviceName failed" }
                     if (running.get()) failAndStop(err)
@@ -283,15 +308,16 @@ class CastForegroundService : Service() {
                 }
                 nativeHandle = handle
                 val neg = CorpetiNative.getNegotiated(handle)
-                Log.i(TAG, "Negotiated WFD: ${neg.width}x${neg.height}@${neg.fps}Hz audio=${neg.audioCodec} rtp=${neg.sinkRtpAddr}")
+                val effectiveHevc = !isChromecast && useHevc
+                Log.i(TAG, "Negotiated ${if (isChromecast) "Chromecast" else "WFD"}: ${neg.width}x${neg.height}@${neg.fps}Hz audio=${neg.audioCodec} rtp=${neg.sinkRtpAddr}")
 
                 val (codec, surface) = configureHardwareEncoder(
                     width = neg.width,
                     height = neg.height,
                     fps = neg.fps,
-                    useHevc = useHevc,
+                    useHevc = effectiveHevc,
                     useCompatEncoder = useCompatEncoder,
-                    bitrateBps = bitrateMbps * 1_000_000,
+                    bitrateBps = effectiveBitrateMbps * 1_000_000,
                 )
                 mediaCodec = codec
                 inputSurface = surface
@@ -299,7 +325,7 @@ class CastForegroundService : Service() {
                 // Start AudioPlaybackCapture BEFORE EglSurfacePacer so MediaCodec never builds up
                 // a startup backlog of encoded frames while AudioRecord initializes!
                 val audioStarted = if (wantAudio && neg.audioCodec != "none") {
-                    startAudioCapture(projection, handle, useAac = neg.audioCodec == "aac")
+                    startAudioCapture(projection, handle, audioMode = neg.audioCodec)
                 } else {
                     false
                 }
@@ -330,7 +356,7 @@ class CastForegroundService : Service() {
                 )
 
                 val resLabel = "${neg.width}×${neg.height} @ ${neg.fps} Hz"
-                val codecLabel = if (useHevc) "H.265" else "H.264"
+                val codecLabel = if (effectiveHevc) "H.265" else "H.264"
                 updateNotification("Casting to $deviceName · $resLabel")
                 _state.value = CastUiState.Streaming(
                     deviceName = deviceName,
@@ -543,7 +569,7 @@ class CastForegroundService : Service() {
     private fun startAudioCapture(
         projection: MediaProjection,
         handle: Long,
-        useAac: Boolean,
+        audioMode: String,
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return runCatching {
@@ -584,7 +610,78 @@ class CastForegroundService : Service() {
             audioRecord = record
             record.startRecording()
 
-            if (useAac) {
+            if (audioMode == "opus") {
+                val opusFormat = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_OPUS,
+                    48_000,
+                    2,
+                ).apply {
+                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192)
+                }
+                val opusEnc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+                opusEnc.configure(opusFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                opusEnc.start()
+                audioCodec = opusEnc
+
+                audioThread = Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                    // 10 ms @ 48 kHz stereo S16LE = 480 samples/ch = 1920 bytes
+                    val pcmBuf = java.nio.ByteBuffer.allocateDirect(1920)
+                    val opusScratch = java.nio.ByteBuffer.allocateDirect(4096)
+                    val outInfo = MediaCodec.BufferInfo()
+                    var ptsUs = 0L
+                    try {
+                        while (running.get()) {
+                            pcmBuf.clear()
+                            val read = record.read(pcmBuf, 1920, AudioRecord.READ_BLOCKING)
+                            if (read <= 0) {
+                                if (read < 0) break
+                                continue
+                            }
+                            val inIdx = opusEnc.dequeueInputBuffer(10_000L)
+                            if (inIdx >= 0) {
+                                val inBuf = opusEnc.getInputBuffer(inIdx)
+                                if (inBuf != null) {
+                                    inBuf.clear()
+                                    pcmBuf.position(0)
+                                    pcmBuf.limit(read.coerceAtMost(inBuf.remaining()))
+                                    inBuf.put(pcmBuf)
+                                    opusEnc.queueInputBuffer(inIdx, 0, pcmBuf.limit(), ptsUs, 0)
+                                    ptsUs += (pcmBuf.limit().toLong() * 1_000_000L) / (48_000L * 4L)
+                                }
+                            }
+                            while (running.get()) {
+                                val outIdx = opusEnc.dequeueOutputBuffer(outInfo, 0L)
+                                if (outIdx < 0) break
+                                try {
+                                    val isCfg = (outInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                    val outBuf = opusEnc.getOutputBuffer(outIdx)
+                                    if (!isCfg && outBuf != null && outInfo.size > 0) {
+                                        // Android's Opus encoder emits 20 ms (960 samples) packets by default.
+                                        val ok = if (outBuf.isDirect) {
+                                            CorpetiNative.nativePushAudioOpus(handle, outBuf, outInfo.offset, outInfo.size, 960)
+                                        } else if (outInfo.size <= opusScratch.capacity()) {
+                                            outBuf.position(outInfo.offset)
+                                            outBuf.limit(outInfo.offset + outInfo.size)
+                                            opusScratch.clear()
+                                            opusScratch.put(outBuf)
+                                            CorpetiNative.nativePushAudioOpus(handle, opusScratch, 0, outInfo.size, 960)
+                                        } else {
+                                            true
+                                        }
+                                        if (!ok) return@Thread
+                                    }
+                                } finally {
+                                    opusEnc.releaseOutputBuffer(outIdx, false)
+                                }
+                            }
+                        }
+                    } catch (e: IllegalStateException) {
+                        if (running.get()) Log.w(TAG, "Opus encoder stopped: ${e.message}")
+                    }
+                }, "corpeti-audio-opus").apply { start() }
+            } else if (audioMode == "aac") {
                 val aacFormat = MediaFormat.createAudioFormat(
                     MediaFormat.MIMETYPE_AUDIO_AAC,
                     48_000,

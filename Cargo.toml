@@ -4,6 +4,7 @@ members = [
     "crates/corpeti-core",
     "crates/corpeti-mux",
     "crates/corpeti-wfd",
+    "crates/corpeti-chromecast",
     "crates/corpeti-dlna",
     "crates/corpeti-media",
     "crates/corpeti-sink",

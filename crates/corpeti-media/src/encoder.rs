@@ -952,16 +952,14 @@ fn build_encoder_tail(
     } else {
         "false"
     };
-    let par_cap = if cfg.preserve_aspect_ratio {
-        ",pixel-aspect-ratio=1/1"
-    } else {
-        ""
-    };
-    // For VA-API scaling with black borders (Mirror & Window modes), `pixel-aspect-ratio=1/1`
-    // is required so `vapostproc` actually adds pillarbox/letterbox bars instead of negotiating
-    // a non-square PAR (e.g. 9/10) that TVs stretch back to 16:9. Furthermore, adding borders in
-    // GPU VAMemory BGRx before converting to NV12 guarantees true jet-black RGB(0,0,0) -> NV12
-    // (Y=16, U=128, V=128) borders instead of AMD VA-API's raw NV12 zero-fill green (0,73,0)!
+    // Always force square pixels (`pixel-aspect-ratio=1/1`) on the scaled output caps:
+    // - With `add-borders=true`, the scaler adds black pillarbox/letterbox bars to keep AR.
+    // - With `add-borders=false`, the scaler stretches pixels to fill `w x h` AND writes SAR 1:1
+    //   into H.264 SPS VUI (omitting PAR causes GStreamer to emit non-square PAR like 9/10, which
+    //   spec-compliant decoders like Chromecast honour by re-pillarboxing the stretched image!).
+    // For VA-API with black borders (Mirror & Window modes), adding borders in GPU VAMemory BGRx
+    // before converting to NV12 guarantees true jet-black RGB(0,0,0) -> NV12 (Y=16, U=128, V=128)
+    // borders instead of AMD VA-API's raw NV12 zero-fill green (0,73,0).
     let va_scale_stage = if cfg.preserve_aspect_ratio && !is_virtual {
         format!(
             "vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=BGRx,width={w},height={h},pixel-aspect-ratio=1/1 ! \
@@ -969,7 +967,7 @@ fn build_encoder_tail(
         )
     } else {
         format!(
-            "vapostproc add-borders=false ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h}"
+            "vapostproc add-borders=false ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709,width={w},height={h},pixel-aspect-ratio=1/1"
         )
     };
 
@@ -1004,7 +1002,7 @@ fn build_encoder_tail(
         }
         EncoderKind::Nvenc => {
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=NV12,width={w},height={h}{par_cap} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=NV12,width={w},height={h},pixel-aspect-ratio=1/1 ! \
                  nvh264enc name=venc bitrate={kbps} rc-mode=cbr zerolatency=true gop-size={gop} bframes=0 aud=true ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
@@ -1023,7 +1021,7 @@ fn build_encoder_tail(
         }
         EncoderKind::X264ZeroLatency => {
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h}{par_cap} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1 ! \
                  x264enc name=venc tune=zerolatency speed-preset=ultrafast sliced-threads=true \
                  bitrate={kbps} vbv-buf-capacity=100 bframes=0 ref=1 aud=true key-int-max={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
@@ -1032,7 +1030,7 @@ fn build_encoder_tail(
         EncoderKind::OpenH264 => {
             let bps = kbps.saturating_mul(1000);
             format!(
-                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h}{par_cap} ! \
+                "videoconvert ! videoscale add-borders={add_borders} ! video/x-raw,format=I420,width={w},height={h},pixel-aspect-ratio=1/1 ! \
                  openh264enc name=venc bitrate={bps} complexity=low rate-control=bitrate gop-size={gop} ! \
                  video/x-h264,stream-format=byte-stream,alignment=au"
             )
@@ -1210,5 +1208,32 @@ mod tests {
             assert!(!frames.iter().any(|(_, pts)| (13..17).contains(&(pts / SECOND))));
             assert!(frames.windows(2).all(|pair| pair[1].1 > pair[0].1));
         }
+    }
+
+    #[test]
+    fn stretch_mode_forces_square_pixels_so_decoders_do_not_repillarbox() {
+        let cfg = VideoEncodeConfig {
+            preserve_aspect_ratio: false,
+            ..VideoEncodeConfig::default()
+        };
+        let va = build_encoder_tail("pipewiresrc", EncoderKind::VaApiModern, &cfg, "high", false);
+        assert!(va.contains("vapostproc add-borders=false"));
+        assert!(
+            va.contains("width=1920,height=1080,pixel-aspect-ratio=1/1"),
+            "expected square PAR on VA-API stretch output, got: {va}"
+        );
+
+        let x264 = build_encoder_tail(
+            "pipewiresrc",
+            EncoderKind::X264ZeroLatency,
+            &cfg,
+            "high",
+            false,
+        );
+        assert!(x264.contains("videoscale add-borders=false"));
+        assert!(
+            x264.contains("width=1920,height=1080,pixel-aspect-ratio=1/1"),
+            "expected square PAR on x264 stretch output, got: {x264}"
+        );
     }
 }

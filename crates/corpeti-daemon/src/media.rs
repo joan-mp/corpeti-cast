@@ -104,7 +104,8 @@ impl MediaService {
         }
         // The TV may have been off during the last search.
         let fresh = self.discover(3).await?;
-        pick(&fresh).unwrap_or_else(|| Err(anyhow!("no DLNA media player found on the network")))
+        pick(&fresh)
+            .unwrap_or_else(|| Err(anyhow!("no DLNA or Chromecast media player found on the network")))
     }
 
     /// Starts playing `req.path`. With `prepare`, ffmpeg first makes a fixed copy in the
@@ -134,9 +135,10 @@ impl MediaService {
         }
         let renderer = self.resolve(req.renderer.as_deref(), &mime).await?;
         self.cancel_job();
-        // Playing a file replaces Screen Share on that TV; end the Miracast session cleanly.
+        // Playing a file replaces screen casting on that TV; end the Miracast/Chromecast session cleanly.
         let mut note = String::new();
-        if active_cast_ip(&engine.state.read()) == Some(renderer.ip) {
+        let cast_ip = *engine.active_device_ip.read();
+        if cast_ip.or_else(|| active_cast_ip(&engine.state.read())) == Some(renderer.ip) {
             note = " (screen casting to this TV was stopped)".into();
             info!(
                 "Stopping the screen cast to {} to play media on it",
@@ -177,12 +179,14 @@ impl MediaService {
         if info.tracks.is_empty() {
             bail!("ffprobe is not installed or cannot read this file");
         }
-        let container =
-            if renderer.plays_type("video/x-matroska") || !renderer.plays_type("video/mp4") {
-                prepare::Container::Matroska
-            } else {
-                prepare::Container::Mp4
-            };
+        let container = if renderer.is_chromecast() {
+            // Chromecast's Default Media Receiver has best-in-class MP4 + H.264 + AAC support.
+            prepare::Container::Mp4
+        } else if renderer.plays_type("video/x-matroska") || !renderer.plays_type("video/mp4") {
+            prepare::Container::Matroska
+        } else {
+            prepare::Container::Mp4
+        };
         let dir = prepare::work_dir();
         prepare::clean_work_dir();
         std::fs::create_dir_all(&dir)
@@ -465,6 +469,8 @@ mod tests {
             rendering_control_type: None,
             rendering_control_url: None,
             sink_mimes: Vec::new(),
+            protocol: dlna::RendererProtocol::Dlna,
+            port: 0,
         }
     }
 

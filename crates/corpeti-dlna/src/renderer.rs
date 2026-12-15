@@ -15,10 +15,28 @@ const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport";
 const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl";
 const CONNECTION_MANAGER: &str = "urn:schemas-upnp-org:service:ConnectionManager";
 
-/// A TV or speaker that plays media from a URL.
+/// Media casting protocol spoken by a discovered [`Renderer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RendererProtocol {
+    #[default]
+    Dlna,
+    Chromecast,
+}
+
+impl std::fmt::Display for RendererProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dlna => write!(f, "DLNA"),
+            Self::Chromecast => write!(f, "Chromecast"),
+        }
+    }
+}
+
+/// A TV or speaker that plays media from a URL (DLNA/UPnP or Chromecast).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Renderer {
-    /// `dlna:<UDN>`.
+    /// `dlna:<UDN>` or `chromecast:<id>`.
     pub id: String,
     pub name: String,
     pub ip: IpAddr,
@@ -30,9 +48,44 @@ pub struct Renderer {
     /// MIME types the renderer says it plays (empty = it did not say).
     #[serde(default)]
     pub sink_mimes: Vec<String>,
+    /// Protocol used to control this renderer (`dlna` or `chromecast`).
+    #[serde(default)]
+    pub protocol: RendererProtocol,
+    /// Control port (for Chromecast: typically 8009; 0 for DLNA where `location` has the port).
+    #[serde(default)]
+    pub port: u16,
 }
 
 impl Renderer {
+    /// Wraps a discovered Chromecast device as a unified media [`Renderer`].
+    pub fn from_chromecast(dev: &corpeti_chromecast::ChromecastDevice) -> Self {
+        Self {
+            id: dev.id.clone(),
+            name: dev.name.clone(),
+            ip: dev.ip,
+            location: format!("cast://{}:{}", dev.ip, dev.port),
+            av_transport_type: String::new(),
+            av_transport_url: String::new(),
+            rendering_control_type: None,
+            rendering_control_url: None,
+            sink_mimes: dev.supported_media_mimes(),
+            protocol: RendererProtocol::Chromecast,
+            port: dev.port,
+        }
+    }
+
+    pub fn is_chromecast(&self) -> bool {
+        self.protocol == RendererProtocol::Chromecast || self.id.starts_with("chromecast:")
+    }
+
+    pub fn chromecast_port(&self) -> u16 {
+        if self.port != 0 {
+            self.port
+        } else {
+            corpeti_chromecast::DEFAULT_CHROMECAST_PORT
+        }
+    }
+
     fn plays(&self, kind: &str) -> bool {
         self.sink_mimes.is_empty() || self.sink_mimes.iter().any(|m| m.starts_with(kind))
     }
@@ -79,9 +132,32 @@ impl TransportState {
     }
 }
 
-/// Searches the LAN for MediaRenderers for `duration`.
+/// Searches the LAN for DLNA/UPnP MediaRenderers and Chromecast receivers in parallel.
 pub async fn discover(duration: Duration) -> Result<Vec<Renderer>> {
     let duration = duration.clamp(Duration::from_millis(500), Duration::from_secs(10));
+    let (dlna_res, cast_res) = tokio::join!(discover_dlna(duration), corpeti_chromecast::discover(duration));
+
+    let mut out: Vec<Renderer> = Vec::new();
+    match dlna_res {
+        Ok(list) => out.extend(list),
+        Err(e) => debug!("DLNA SSDP discovery error: {e:#}"),
+    }
+    match cast_res {
+        Ok(list) => {
+            for dev in list {
+                let r = Renderer::from_chromecast(&dev);
+                if !out.iter().any(|o| o.id == r.id) {
+                    out.push(r);
+                }
+            }
+        }
+        Err(e) => debug!("Chromecast mDNS discovery error: {e:#}"),
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+async fn discover_dlna(duration: Duration) -> Result<Vec<Renderer>> {
     let locations = tokio::task::spawn_blocking(move || ssdp_search(duration))
         .await
         .context("SSDP task panicked")??;
@@ -98,7 +174,6 @@ pub async fn discover(duration: Duration) -> Result<Vec<Renderer>> {
             out.push(r);
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -283,6 +358,8 @@ pub fn parse_description(
             rendering_control_type: rc.as_ref().map(|r| r.0.clone()),
             rendering_control_url: rc.map(|r| r.1),
             sink_mimes: Vec::new(),
+            protocol: RendererProtocol::Dlna,
+            port: 0,
         },
         cm,
     )))

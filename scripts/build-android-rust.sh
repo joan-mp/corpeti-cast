@@ -57,10 +57,12 @@ build_abi() {
         exit 1
     fi
 
-    echo "==> Building corpeti-android-ffi for ${abi} (${rust_target}, ${PROFILE})..."
+    echo "==> Building corpeti-android-ffi for ${abi} (${rust_target}, ${PROFILE}, 16KB page-aligned)..."
+    local rustflags="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
     env "${env_key}=${clang_bin}" \
         "CC_${rust_target//-/_}=${clang_bin}" \
         "AR_${rust_target//-/_}=${TOOLCHAIN}/llvm-ar" \
+        "RUSTFLAGS=${rustflags}" \
         cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" \
             -p corpeti-android-ffi \
             --target "${rust_target}" \

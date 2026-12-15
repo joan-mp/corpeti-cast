@@ -10,10 +10,15 @@
 //! - Instant RTSP M13 IDR keyframe request forwarding to Android `MediaCodec`
 
 use anyhow::{Context, Result};
+use corpeti_core::chromecast::{
+    self, APP_CHROME_MIRRORING, CastChannel, CastStreamingConfig, CastStreamingSender,
+    NS_RECEIVER, negotiate_streaming, parse_receiver_status,
+};
 use corpeti_core::{
     AtomicPipelineMetrics, AudioCodec, CastSessionConfig, SinkLatencyMode, TelemetrySampler,
     TelemetrySnapshot,
 };
+use corpeti_mux::h264::H264Normalizer;
 use corpeti_mux::{AudioPayload, MpegTsMuxer, PacerConfig, RtpPacerSender};
 use corpeti_wfd::{
     DEFAULT_WFD_RTSP_PORT, MiceClient, MiceDiscovery, MiceSession, RtspControlEvent,
@@ -44,6 +49,7 @@ pub const EVENT_LOCAL_IDR_REQUESTED: i32 = 5;
 #[cfg(target_os = "android")]
 mod media;
 
+#[cfg(target_os = "android")]
 mod android_log {
     use std::ffi::CString;
     use std::fmt::Write as _;
@@ -328,6 +334,7 @@ pub struct AndroidCastSession {
     sampler: Mutex<TelemetrySampler>,
     rtsp_teardown_tx: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
     mice_stream: Mutex<Option<MiceSession>>,
+    cast_teardown: Mutex<Option<(Arc<CastChannel>, String)>>,
     pump_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -472,6 +479,7 @@ impl AndroidCastSession {
                 match neg.audio.codec {
                     AudioCodec::AacLc48k => "aac".into(),
                     AudioCodec::Lpcm48k => "lpcm".into(),
+                    AudioCodec::Opus48k => "opus".into(),
                 }
             },
             sink_rtp_addr: neg.sink_rtp_addr.to_string(),
@@ -631,6 +639,7 @@ impl AndroidCastSession {
                         let payload = match aframe.codec {
                             AudioCodec::Lpcm48k => AudioPayload::Lpcm48kS16Le(&aframe.data),
                             AudioCodec::AacLc48k => AudioPayload::AacAdts(&aframe.data),
+                            AudioCodec::Opus48k => continue,
                         };
                         muxer.mux_audio_with_pcr(payload, apts, pcr, audio_ts_buf);
                         pump_metrics.record_audio_frame(aframe.data.len());
@@ -762,6 +771,237 @@ impl AndroidCastSession {
             )),
             rtsp_teardown_tx: Mutex::new(Some(teardown_tx)),
             mice_stream: Mutex::new(Some(mice_stream)),
+            cast_teardown: Mutex::new(None),
+            pump_thread: Mutex::new(Some(pump_thread)),
+        })
+    }
+
+    /// Starts an ultra-low-latency Chromecast Cast Streaming (`0F5096E8`) session over UDP RTP/RTCP.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_chromecast(
+        target_ip: &str,
+        cast_port: u16,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        playout_delay_ms: u32,
+        audio_enabled: bool,
+    ) -> Result<Self> {
+        ensure_logging();
+        let ip: IpAddr = target_ip
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid Chromecast IP '{}'", target_ip))?;
+        let port = if cast_port != 0 {
+            cast_port
+        } else {
+            chromecast::DEFAULT_CHROMECAST_PORT
+        };
+        let target_delay_ms = playout_delay_ms.clamp(10, 500);
+
+        let (channel, negotiated) = runtime().block_on(async {
+            let ch = CastChannel::connect(ip, port).await?;
+            let stream_cfg = CastStreamingConfig {
+                width,
+                height,
+                fps,
+                max_bitrate_bps: bitrate_kbps.saturating_mul(1000),
+                target_delay_ms,
+                enable_audio: audio_enabled,
+                // AC_BE avoids Pixel/mobile bcmdhd AC_VI short-retry Wi-Fi drops.
+                enable_qos_dscp: false,
+            };
+            let neg = negotiate_streaming(&ch, &stream_cfg).await?;
+            Ok::<_, anyhow::Error>((Arc::new(ch), neg))
+        })?;
+
+        let mut cast_sender =
+            CastStreamingSender::connect(ip, &negotiated, target_delay_ms, false)?;
+
+        let has_audio = negotiated.audio.is_some();
+        let negotiated_info = NegotiatedInfo {
+            width,
+            height,
+            fps,
+            video_codec: "h264".into(),
+            audio_codec: if has_audio {
+                "opus".into()
+            } else {
+                "none".into()
+            },
+            sink_rtp_addr: format!("{}:{}", ip, negotiated.udp_port),
+            sink_latency_mode: None,
+        };
+
+        let metrics = AtomicPipelineMetrics::new_shared(bitrate_kbps);
+        let (video_tx, video_rx) = bounded::<VideoPacket>(3);
+        let video_rx_for_drop = video_rx.clone();
+        let (audio_tx, audio_rx) = bounded::<AudioPacket>(64);
+        let audio_rx_for_drop = audio_rx.clone();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let ended_flag = Arc::new(AtomicBool::new(false));
+        let idr_pending = Arc::new(AtomicBool::new(false));
+        let local_idr_pending = Arc::new(AtomicBool::new(false));
+        let await_idr_flag = Arc::new(AtomicBool::new(true));
+        let event_state = Arc::new(AtomicU32::new(EVENT_NONE as u32));
+        let error_slot = Arc::new(Mutex::new(None));
+
+        // Watch CastV2 control channel for remote teardown (e.g. user pressed Home on TV remote)
+        let mut cast_events = channel.subscribe();
+        let ev_stop = stop_flag.clone();
+        let ev_ended = ended_flag.clone();
+        let ev_state = event_state.clone();
+        runtime().spawn(async move {
+            loop {
+                if ev_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match cast_events.recv().await {
+                    Ok(msg) if msg.namespace == NS_RECEIVER => {
+                        if let Some(text) = msg.payload_str()
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
+                            && v.get("type").and_then(|t| t.as_str()) == Some("RECEIVER_STATUS")
+                        {
+                            let st = parse_receiver_status(&v);
+                            if !st.apps.iter().any(|a| a.app_id == APP_CHROME_MIRRORING) {
+                                ev_ended.store(true, Ordering::Release);
+                                ev_state.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        if !ev_stop.load(Ordering::Relaxed) {
+                            ev_ended.store(true, Ordering::Release);
+                            ev_state.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let pump_stop = stop_flag.clone();
+        let pump_ended = ended_flag.clone();
+        let pump_idr = idr_pending.clone();
+        let pump_await_idr = await_idr_flag.clone();
+        let pump_err = error_slot.clone();
+        let pump_metrics = metrics.clone();
+        let pump_event = event_state.clone();
+
+        let pump_thread = std::thread::Builder::new()
+            .name("corpeti-android-cast-rtp".into())
+            .spawn(move || {
+                let mut normalizer = H264Normalizer::new();
+                normalizer.set_target_fps(fps);
+                let epoch = Instant::now();
+                let now_90k = || -> u32 {
+                    ((epoch.elapsed().as_nanos() * 90_000) / 1_000_000_000) as u32
+                };
+                let now_48k = || -> u32 {
+                    ((epoch.elapsed().as_nanos() * 48_000) / 1_000_000_000) as u32
+                };
+                let mut audio_ts_cursor: Option<u32> = None;
+
+                while !pump_stop.load(Ordering::Relaxed) {
+                    let fb = cast_sender.poll_rtcp_feedback();
+                    if fb.pli_requested {
+                        pump_metrics.m13_idr_requests.fetch_add(1, Ordering::Relaxed);
+                        pump_idr.store(true, Ordering::Release);
+                    }
+
+                    while let Ok(aframe) = audio_rx.try_recv() {
+                        if aframe.codec != AudioCodec::Opus48k {
+                            continue;
+                        }
+                        let ts = *audio_ts_cursor.get_or_insert_with(now_48k);
+                        audio_ts_cursor = Some(ts.wrapping_add(aframe.samples_per_channel));
+                        if let Err(e) = cast_sender.send_audio_frame(&aframe.data, ts) {
+                            *pump_err.lock() = Some(format!("Cast audio RTP error: {e:#}"));
+                            pump_ended.store(true, Ordering::Release);
+                            pump_event.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                            return;
+                        }
+                        pump_metrics.record_audio_frame(aframe.data.len());
+                    }
+
+                    cast_sender
+                        .maybe_send_sender_reports(now_90k(), audio_ts_cursor.unwrap_or_else(now_48k));
+
+                    match video_rx.recv_timeout(Duration::from_millis(3)) {
+                        Ok(vframe) => {
+                            let (norm_au, au_info) = normalizer.normalize(&vframe.data);
+                            let is_idr = vframe.is_keyframe || au_info.is_idr;
+                            if pump_await_idr.load(Ordering::Acquire) {
+                                if is_idr && au_info.has_sps && au_info.has_pps {
+                                    pump_await_idr.store(false, Ordering::Release);
+                                } else {
+                                    pump_metrics.record_video_drop();
+                                    continue;
+                                }
+                            }
+
+                            // Stamp RTP at send time so targetDelay=20 ms leaves full ~18 ms decode
+                            // margin on Chromecast Ultra (~60 ms glass-to-glass without vsync slips).
+                            let rtp_ts = now_90k();
+
+                            let t0 = Instant::now();
+                            // Small frames (<8 packets) fire immediately; large P-frames & IDRs
+                            // micro-pace in 4-packet batches inside `CastStreamingSender`.
+                            let pacing = if is_idr { 2_500 } else { 1_200 };
+                            if let Err(e) = cast_sender.send_video_frame(norm_au, rtp_ts, is_idr, pacing)
+                            {
+                                *pump_err.lock() = Some(format!("Cast video RTP error: {e:#}"));
+                                pump_ended.store(true, Ordering::Release);
+                                pump_event.store(EVENT_TEARDOWN as u32, Ordering::Release);
+                                break;
+                            }
+                            let pace_us = t0.elapsed().as_micros() as u64;
+                            pump_metrics
+                                .last_pace_latency_us
+                                .store(pace_us, Ordering::Relaxed);
+                            let q_age = vframe.ready_at.elapsed().as_micros() as u64;
+                            pump_metrics.last_queue_age_us.store(q_age, Ordering::Relaxed);
+                            pump_metrics.record_video_frame(vframe.data.len(), 0, is_idr);
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .context("spawn Android Chromecast RTP pump thread")?;
+
+        Ok(Self {
+            negotiated: negotiated_info,
+            video_hevc: false,
+            video_tx,
+            video_rx_for_drop,
+            audio_tx,
+            audio_rx_for_drop,
+            lpcm_accum: Mutex::new(Vec::new()),
+            codec_config: Mutex::new(Vec::with_capacity(256)),
+            stop_flag,
+            teardown_done: AtomicBool::new(false),
+            paused_flag,
+            ended_flag,
+            idr_pending,
+            local_idr_pending,
+            await_idr_flag,
+            event_state,
+            error_slot,
+            metrics,
+            sampler: Mutex::new(TelemetrySampler::new_with_memory_path(
+                "Android MediaCodec H.264 (Chromecast)",
+                true,
+                "Surface",
+            )),
+            rtsp_teardown_tx: Mutex::new(None),
+            mice_stream: Mutex::new(None),
+            cast_teardown: Mutex::new(Some((channel, negotiated.app.session_id))),
             pump_thread: Mutex::new(Some(pump_thread)),
         })
     }
@@ -902,6 +1142,33 @@ impl AndroidCastSession {
         }
     }
 
+    /// Accepts a raw Opus 48 kHz stereo frame from Android `MediaCodec("audio/opus")`
+    /// for Chromecast Cast Streaming.
+    pub fn push_audio_opus(&self, raw_opus: &[u8], fallback_samples: u32) -> bool {
+        if self.stop_flag.load(Ordering::Relaxed) || raw_opus.is_empty() {
+            return false;
+        }
+        let samples = opus_packet_samples_48k(raw_opus)
+            .unwrap_or_else(|| fallback_samples.clamp(120, 2880));
+        let apkt = AudioPacket {
+            codec: AudioCodec::Opus48k,
+            data: raw_opus.to_vec(),
+            samples_per_channel: samples,
+        };
+        match self.audio_tx.try_send(apkt) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(f)) => {
+                self.metrics
+                    .audio_channel_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                let _ = self.audio_rx_for_drop.try_recv();
+                let _ = self.audio_tx.try_send(f);
+                true
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
     pub fn poll_event(&self) -> i32 {
         if self.idr_pending.swap(false, Ordering::AcqRel) {
             return EVENT_IDR_REQUESTED;
@@ -944,7 +1211,15 @@ impl AndroidCastSession {
         let pump_ms = t0.elapsed().as_millis();
         let td = self.rtsp_teardown_tx.lock().take();
         let ms = self.mice_stream.lock().take();
+        let cc = self.cast_teardown.lock().take();
         runtime().block_on(async {
+            if let Some((ch, app_session_id)) = cc {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    ch.stop_app(&app_session_id),
+                )
+                .await;
+            }
             // Match Linux `corpeti-daemon/src/engine.rs`'s proven-clean LG webOS teardown order:
             // 1. Complete RTSP M5 `wfd_trigger_method: TEARDOWN` -> TV M8 `TEARDOWN` -> `200 OK` FIRST.
             // 2. THEN send MS-MICE `STOP_PROJECTION` (matching `source_id`) + TCP FIN.
@@ -976,6 +1251,30 @@ impl Drop for AndroidCastSession {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Parses exact 48 kHz sample count per channel from an RFC 6716 Opus packet TOC byte.
+fn opus_packet_samples_48k(pkt: &[u8]) -> Option<u32> {
+    let toc = *pkt.first()?;
+    let config = toc >> 3;
+    let frame_samples: u32 = match config {
+        0 | 4 | 8 | 12 | 14 => 480,  // 10 ms
+        1 | 5 | 9 | 13 | 15 => 960,  // 20 ms
+        2 | 6 | 10 => 1920,          // 40 ms
+        3 | 7 | 11 => 2880,          // 60 ms
+        16 | 20 | 24 | 28 => 120,    // 2.5 ms
+        17 | 21 | 25 | 29 => 240,    // 5 ms
+        18 | 22 | 26 | 30 => 480,    // 10 ms
+        19 | 23 | 27 | 31 => 960,    // 20 ms
+        _ => return None,
+    };
+    let n_frames: u32 = match toc & 0x03 {
+        0 => 1,
+        1 | 2 => 2,
+        3 => (*pkt.get(1)? & 0x3F) as u32,
+        _ => return None,
+    };
+    (n_frames > 0).then(|| frame_samples * n_frames)
 }
 
 fn jstr_to_string(env: &mut JNIEnv, s: JString) -> Result<String> {
@@ -1291,6 +1590,105 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeSt
     let boxed = unsafe { Box::from_raw(handle as *mut AndroidCastSession) };
     boxed.stop();
     drop(boxed);
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeStartChromecastSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    target_ip: JString,
+    cast_port: jint,
+    width: jint,
+    height: jint,
+    fps: jint,
+    bitrate_kbps: jint,
+    playout_delay_ms: jint,
+    audio_enabled: jboolean,
+) -> jlong {
+    let res = (|| -> Result<Box<AndroidCastSession>> {
+        let ip = jstr_to_string(&mut env, target_ip)?;
+        let session = AndroidCastSession::start_chromecast(
+            &ip,
+            cast_port.clamp(1, 65535) as u16,
+            width.max(320) as u32,
+            height.max(240) as u32,
+            fps.clamp(15, 60) as u32,
+            bitrate_kbps.clamp(2_000, 40_000) as u32,
+            playout_delay_ms.clamp(10, 500) as u32,
+            audio_enabled != 0,
+        )?;
+        Ok(Box::new(session))
+    })();
+
+    match res {
+        Ok(boxed) => {
+            set_last_error("");
+            Box::into_raw(boxed) as jlong
+        }
+        Err(e) => {
+            set_last_error(format!("{:#}", e));
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativePushAudioOpus(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+    samples_per_channel: jint,
+) -> jboolean {
+    if handle == 0 || length <= 0 || offset < 0 {
+        return JNI_FALSE;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&buffer) else {
+        return JNI_FALSE;
+    };
+    let Ok(cap) = env.get_direct_buffer_capacity(&buffer) else {
+        return JNI_FALSE;
+    };
+    let start = offset as usize;
+    let len = length as usize;
+    if start.saturating_add(len) > cap {
+        return JNI_FALSE;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.add(start), len) };
+    let session = unsafe { &*(handle as *const AndroidCastSession) };
+    if session.push_audio_opus(slice, samples_per_channel.max(120) as u32) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeScanChromecastJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    timeout_ms: jint,
+) -> jstring {
+    ensure_logging();
+    let dur = Duration::from_millis(timeout_ms.clamp(1000, 10000) as u64);
+    let found = runtime()
+        .block_on(chromecast::discover(dur))
+        .unwrap_or_default();
+    let list: Vec<DiscoveredMiceDevice> = found
+        .into_iter()
+        .filter(|d| d.supports_video)
+        .map(|d| DiscoveredMiceDevice {
+            id: d.id,
+            name: d.name,
+            ip: d.ip.to_string(),
+            port: d.port,
+        })
+        .collect();
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".into());
+    string_to_jstr(&mut env, &json)
 }
 
 #[unsafe(no_mangle)]

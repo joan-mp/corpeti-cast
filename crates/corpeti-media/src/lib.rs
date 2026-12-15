@@ -6,9 +6,9 @@ pub mod encoder;
 pub mod gst_dyn;
 pub mod present;
 
-pub use audio::{cleanup_stale_virtual_sinks, AudioCaptureFrame, AudioRouterHandle};
+pub use audio::{cleanup_stale_virtual_sinks, has_opus_encoder, AudioCaptureFrame, AudioRouterHandle};
 pub use diag::collect_diagnostics;
-pub use display::{CaptureSource, DisplayCaptureHandle, DisplayManager};
+pub use display::{CaptureSource, DisplayCaptureHandle, DisplayManager, ShellWindowPick};
 pub use encoder::{
     encode_black_idr_frame, EncodedVideoFrame, EncoderKind, VideoEncoderHandle, VideoSourceKind,
 };

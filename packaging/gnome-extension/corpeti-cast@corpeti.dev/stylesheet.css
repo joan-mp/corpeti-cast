@@ -1,0 +1,138 @@
+/* Corpeti Cast — GNOME Shell Quick Settings mode & window picker dialogs */
+
+.corpeti-mode-dialog {
+    width: 720px;
+    max-width: 760px;
+}
+
+.corpeti-mode-row {
+    spacing: 14px;
+    margin-top: 8px;
+    margin-bottom: 4px;
+}
+
+.corpeti-mode-card {
+    border-radius: 16px;
+    padding: 16px 14px 18px 14px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 2px solid rgba(255, 255, 255, 0.10);
+    transition-duration: 140ms;
+}
+
+.corpeti-mode-card:hover {
+    background-color: rgba(98, 160, 234, 0.14);
+    border-color: rgba(98, 160, 234, 0.65);
+}
+
+.corpeti-mode-card:focus {
+    background-color: rgba(98, 160, 234, 0.18);
+    border-color: #62a0ea;
+}
+
+.corpeti-mode-card:active {
+    background-color: rgba(98, 160, 234, 0.28);
+    border-color: #62a0ea;
+}
+
+.corpeti-mode-card-inner {
+    spacing: 10px;
+}
+
+.corpeti-mode-art {
+    width: 160px;
+    height: 96px;
+}
+
+.corpeti-mode-title {
+    font-size: 1.08em;
+    font-weight: 700;
+    margin-top: 2px;
+}
+
+.corpeti-mode-subtitle {
+    font-size: 0.88em;
+    opacity: 0.72;
+}
+
+/* Single-App live window picker dialog */
+
+.corpeti-window-dialog {
+    width: 760px;
+    max-width: 820px;
+}
+
+.corpeti-window-scroll {
+    max-height: 450px;
+    margin-top: 8px;
+    margin-bottom: 4px;
+}
+
+.corpeti-window-grid {
+    spacing: 14px;
+    padding: 4px 2px;
+}
+
+.corpeti-window-row {
+    spacing: 14px;
+}
+
+.corpeti-win-card {
+    width: 218px;
+    border-radius: 15px;
+    padding: 10px 10px 12px 10px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 2px solid rgba(255, 255, 255, 0.10);
+    transition-duration: 140ms;
+}
+
+.corpeti-win-card:hover {
+    background-color: rgba(98, 160, 234, 0.14);
+    border-color: rgba(98, 160, 234, 0.68);
+}
+
+.corpeti-win-card:focus {
+    background-color: rgba(98, 160, 234, 0.18);
+    border-color: #62a0ea;
+}
+
+.corpeti-win-card:active {
+    background-color: rgba(98, 160, 234, 0.28);
+    border-color: #62a0ea;
+}
+
+.corpeti-win-card-inner {
+    spacing: 10px;
+}
+
+.corpeti-win-preview {
+    width: 196px;
+    height: 122px;
+    border-radius: 10px;
+    background-color: rgba(0, 0, 0, 0.30);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.corpeti-win-meta {
+    spacing: 9px;
+    padding: 0 2px;
+}
+
+.corpeti-win-texts {
+    spacing: 1px;
+}
+
+.corpeti-win-title {
+    font-size: 0.94em;
+    font-weight: 700;
+}
+
+.corpeti-win-app {
+    font-size: 0.80em;
+    opacity: 0.66;
+}
+
+.corpeti-window-empty {
+    padding: 36px 16px;
+    font-size: 1.0em;
+    opacity: 0.70;
+}

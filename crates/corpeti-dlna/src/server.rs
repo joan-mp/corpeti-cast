@@ -23,9 +23,15 @@ use tracing::{debug, info, warn};
 pub const DEFAULT_MEDIA_PORT: u16 = 7280;
 const CHUNK: usize = 256 * 1024;
 
-/// A readable media file (opened by path on Linux, or a file descriptor from Android).
+enum MediaData {
+    File(File),
+    Bytes(Arc<Vec<u8>>),
+}
+
+/// A readable media file (opened by path on Linux, a file descriptor from Android,
+/// or an in-memory buffer such as an SRT-to-WebVTT converted subtitle).
 pub struct MediaSource {
-    file: File,
+    data: MediaData,
     pub size: u64,
     pub mime: String,
     pub title: String,
@@ -77,7 +83,7 @@ impl MediaSource {
             bail!("not a regular file (streams and pipes cannot be seeked)");
         }
         Ok(Self {
-            file,
+            data: MediaData::File(file),
             size: meta.len(),
             mime,
             title,
@@ -85,14 +91,52 @@ impl MediaSource {
         })
     }
 
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::read_at(&self.file, buf, offset)
+    /// Wraps in-memory bytes (for example, an `.srt` subtitle converted to WebVTT for Chromecast).
+    pub fn from_bytes(bytes: Vec<u8>, mime: String, title: String) -> Self {
+        let size = bytes.len() as u64;
+        Self {
+            data: MediaData::Bytes(Arc::new(bytes)),
+            size,
+            mime,
+            title,
+            subtitle: None,
         }
-        #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_read(&self.file, buf, offset)
+    }
+
+    /// Reads the full contents of a small source (such as a subtitle file).
+    pub fn read_all(&self) -> std::io::Result<Vec<u8>> {
+        let mut out = vec![0u8; self.size as usize];
+        let mut off = 0usize;
+        while off < out.len() {
+            let n = self.read_at(&mut out[off..], off as u64)?;
+            if n == 0 {
+                out.truncate(off);
+                break;
+            }
+            off += n;
+        }
+        Ok(out)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match &self.data {
+            MediaData::File(file) => {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::FileExt::read_at(file, buf, offset)
+                }
+                #[cfg(windows)]
+                {
+                    std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+                }
+            }
+            MediaData::Bytes(bytes) => {
+                let start = (offset as usize).min(bytes.len());
+                let avail = &bytes[start..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                Ok(n)
+            }
         }
     }
 
@@ -363,6 +407,22 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
                 }
             }
         }
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let resp = concat!(
+                "HTTP/1.1 204 No Content\r\n",
+                "Access-Control-Allow-Origin: *\r\n",
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+                "Access-Control-Allow-Headers: Range, Content-Type\r\n",
+                "Access-Control-Expose-Headers: Content-Length, Content-Range\r\n",
+                "Content-Length: 0\r\n",
+                "Connection: keep-alive\r\n\r\n",
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            if close {
+                break;
+            }
+            continue;
+        }
         let source = target
             .split('?')
             .next()
@@ -414,6 +474,8 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
         };
         let mut head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\n\
+             Access-Control-Allow-Origin: *\r\n\
+             Access-Control-Expose-Headers: Content-Length, Content-Range\r\n\
              transferMode.dlna.org: {transfer}\r\ncontentFeatures.dlna.org: {DLNA_FEATURES}\r\n\
              Server: corpeti-cast/{} UPnP/1.0 DLNADOC/1.50\r\n",
             source.mime,
@@ -736,5 +798,41 @@ mod tests {
             local_ip_for("127.0.0.1".parse().unwrap()).unwrap(),
             "127.0.0.1".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn cors_and_in_memory_vtt_subtitles_work_for_chromecast() {
+        let server = MediaServer::bind(0).await.unwrap();
+        let sub = MediaSource::from_bytes(
+            b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi\n".to_vec(),
+            "text/vtt".into(),
+            "clip.vtt".into(),
+        );
+        let p = server.publish(Arc::new(sub), "127.0.0.1".parse().unwrap());
+        let path_part = p
+            .url
+            .split_once(&format!(":{}", server.port()))
+            .unwrap()
+            .1
+            .to_string();
+        assert!(path_part.ends_with(".vtt"));
+
+        let (h, _) = raw(
+            server.port(),
+            &format!("OPTIONS {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(h.starts_with("HTTP/1.1 204"), "{h}");
+        assert!(h.contains("Access-Control-Allow-Origin: *"), "{h}");
+
+        let (h, body) = raw(
+            server.port(),
+            &format!("GET {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+        assert!(h.contains("Access-Control-Allow-Origin: *"), "{h}");
+        assert!(h.contains("Content-Type: text/vtt"), "{h}");
+        assert!(body.starts_with(b"WEBVTT"));
     }
 }

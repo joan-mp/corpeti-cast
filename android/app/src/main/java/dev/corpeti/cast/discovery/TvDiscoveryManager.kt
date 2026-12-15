@@ -68,9 +68,20 @@ class TvDiscoveryManager(
         startNsdDiscovery()
 
         scanJob = scope.launch(Dispatchers.IO) {
-            // Media players (DLNA/UPnP) for playing files, searched while the multicast lock is held.
+            // Media players (DLNA/UPnP + Chromecast) for playing files, searched while the multicast lock is held.
             val mediaScan = launch { MediaCastController.scanRenderersBlocking(timeoutMs = 3000) }
-            // Run Rust mDNS fallback in parallel (handles routers where Android NsdManager misses records).
+            // Chromecast / Google TV displays for ultra-low-latency Cast Streaming (0F5096E8).
+            val ccScan = launch {
+                runCatching {
+                    val found = CorpetiNative.scanChromecasts(timeoutMs = 2800)
+                    for (tv in found) {
+                        upsertDevice(tv)
+                    }
+                }.onFailure {
+                    Log.w(TAG, "Chromecast mDNS scan failed: ${it.message}")
+                }
+            }
+            // Run Rust MS-MICE mDNS fallback in parallel (handles routers where Android NsdManager misses records).
             runCatching {
                 val rustFound = CorpetiNative.scanMice(timeoutMs = 2800)
                 for (tv in rustFound) {
@@ -81,6 +92,7 @@ class TvDiscoveryManager(
             }
 
             delay(durationMs.coerceAtLeast(1500L))
+            ccScan.join()
             mediaScan.join()
             stopNsdDiscovery()
             releaseMulticastLock()
@@ -106,12 +118,14 @@ class TvDiscoveryManager(
             trimmed to 7250
         }
         if (host.isEmpty()) return null
+        val isCc = port == 8009
         val tv = DiscoveredTv(
-            id = "direct:$host:$port",
-            name = "TV ($host)",
+            id = if (isCc) "chromecast:$host:$port" else "direct:$host:$port",
+            name = if (isCc) "Chromecast ($host)" else "TV ($host)",
             ip = host,
             port = port,
-            source = "Direct IP",
+            source = if (isCc) "Chromecast" else "Direct IP",
+            protocol = if (isCc) "chromecast" else "miracast",
         )
         upsertDevice(tv)
         return tv
@@ -151,7 +165,8 @@ class TvDiscoveryManager(
                 val ip = o.optString("ip", "")
                 if (ip.isBlank()) continue
                 val port = o.optInt("port", 7250).coerceIn(1, 65535)
-                val name = o.optString("name", "Miracast TV ($ip)")
+                val protocol = o.optString("protocol", if (port == 8009) "chromecast" else "miracast")
+                val name = o.optString("name", if (protocol == "chromecast") "Chromecast ($ip)" else "Miracast TV ($ip)")
                 val id = o.optString("id", "saved:$ip:$port")
                 upsertDevice(
                     DiscoveredTv(
@@ -160,6 +175,7 @@ class TvDiscoveryManager(
                         ip = ip,
                         port = port,
                         source = "Saved",
+                        protocol = protocol,
                     ),
                     persist = false,
                 )
@@ -177,6 +193,7 @@ class TvDiscoveryManager(
                         put("name", tv.name)
                         put("ip", tv.ip)
                         put("port", tv.port)
+                        put("protocol", tv.protocol)
                     }
                 )
             }
