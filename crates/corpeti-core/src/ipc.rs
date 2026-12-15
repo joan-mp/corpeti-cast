@@ -1,4 +1,5 @@
 use crate::{AudioRoutingMode, CastDevice, CastSessionConfig, DisplayMode, SessionState, TelemetrySnapshot};
+use corpeti_dlna::{MediaStatus, Renderer};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -41,6 +42,86 @@ pub enum DaemonRequest {
     SetFreezeFrame { enabled: bool },
     ListMonitors,
     Diagnostics,
+    /// Searches the LAN for DLNA media renderers (TVs, speakers) for `duration_secs`.
+    ListRenderers { duration_secs: u64 },
+    /// Plays a local media file on a renderer; the TV fetches it from the daemon.
+    /// `renderer` is a renderer id, IP or part of its name (None = the only one found).
+    PlayMedia {
+        path: String,
+        renderer: Option<String>,
+        /// External subtitle file: None = the first one found next to the video,
+        /// Some("") = none, Some(path) = that file.
+        #[serde(default)]
+        subtitle: Option<String>,
+        /// Make a fixed copy with ffmpeg first (audio track, audio format, subtitles inside).
+        #[serde(default)]
+        prepare: Option<MediaPrepare>,
+        /// Where to start, in seconds.
+        #[serde(default)]
+        start_at: Option<u64>,
+        /// Start where the TV is now (when restarting the same file with other options).
+        #[serde(default)]
+        resume: bool,
+    },
+    /// Lists a file's audio/subtitle tracks and the subtitle files next to it.
+    ProbeMedia { path: String },
+    MediaControl { action: MediaAction },
+    GetMediaStatus,
+}
+
+/// One audio or subtitle track inside a media file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaTrack {
+    /// "audio" or "subtitle".
+    pub kind: String,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub channels: Option<u32>,
+    pub default: bool,
+}
+
+/// How to fix a video for a TV before sending it: ffmpeg copies the video untouched
+/// into a temporary file with these changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaPrepare {
+    /// Audio track to play (0-based among the audio tracks): it goes first and is the
+    /// default, since many TVs ignore the default flag and play the first one.
+    #[serde(default)]
+    pub audio_track: Option<usize>,
+    /// Convert that track to AAC, for TVs that cannot decode its format (DTS, TrueHD...).
+    #[serde(default)]
+    pub convert_audio: bool,
+    /// Put the external subtitle file inside the video, for TVs that ignore subtitle files.
+    #[serde(default)]
+    pub embed_subtitles: bool,
+}
+
+impl MediaPrepare {
+    pub fn is_needed(&self) -> bool {
+        self.audio_track.is_some() || self.convert_audio || self.embed_subtitles
+    }
+}
+
+/// What a media file contains, for choosing subtitles before playing it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaProbe {
+    /// Subtitle files next to the video, best match first.
+    pub external_subtitles: Vec<String>,
+    /// Tracks inside the file (empty when ffprobe is not installed).
+    pub tracks: Vec<MediaTrack>,
+    pub duration_secs: Option<u64>,
+}
+
+/// Control of the media playing on a renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MediaAction {
+    Pause,
+    Resume,
+    Stop,
+    Seek { secs: u64 },
+    Volume { level: u8 },
 }
 
 /// Physical or virtual monitor info returned by `ListMonitors`.
@@ -77,6 +158,9 @@ pub struct SystemDiagnostics {
     pub libgstreamer_loaded: bool,
     #[serde(default)]
     pub firewall_rtsp_status: String,
+    /// Inbound reachability of the DLNA media file server port.
+    #[serde(default)]
+    pub firewall_media_status: String,
 }
 
 /// Response returned by `corpeti-castd`.
@@ -103,6 +187,15 @@ pub enum DaemonResponse {
     },
     Diagnostics {
         diag: SystemDiagnostics,
+    },
+    Renderers {
+        renderers: Vec<Renderer>,
+    },
+    MediaStatus {
+        media: MediaStatus,
+    },
+    MediaProbe {
+        probe: MediaProbe,
     },
     Error {
         message: String,

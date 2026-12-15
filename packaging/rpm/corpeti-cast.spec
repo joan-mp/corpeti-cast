@@ -21,6 +21,8 @@ Requires:       gtk4
 Requires:       libadwaita
 Requires:       python3-gobject
 Recommends:     gnome-shell
+# Lists the tracks of a file and fixes audio/subtitles for TVs before playing it
+Recommends:     /usr/bin/ffmpeg
 
 %description
 Corpeti Cast is an AirPlay-grade, ultra-low-latency Miracast (WFD R1/R2 and

@@ -92,6 +92,7 @@ pub async fn collect_diagnostics() -> SystemDiagnostics {
             }
 
     diag.firewall_rtsp_status = probe_firewall_rtsp_status();
+    diag.firewall_media_status = probe_firewall_media_status();
     diag
 }
 
@@ -113,6 +114,19 @@ fn port_list_allows_tcp(ports_output: &str, port: u16) -> bool {
 }
 
 fn probe_firewall_rtsp_status() -> String {
+    probe_firewall_status(7236, "Miracast RTSP")
+}
+
+/// Inbound TCP reachability of the DLNA media file server, which the TV connects to.
+fn probe_firewall_media_status() -> String {
+    let port = std::env::var("CORPETI_MEDIA_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(corpeti_core::dlna::DEFAULT_MEDIA_PORT);
+    probe_firewall_status(port, "media file playback")
+}
+
+fn probe_firewall_status(port: u16, purpose: &str) -> String {
     // 1. Check firewalld (Fedora / RHEL / openSUSE / Arch)
     let fw_active = Command::new("systemctl")
         .args(["is-active", "--quiet", "firewalld"])
@@ -129,15 +143,15 @@ fn probe_firewall_rtsp_status() -> String {
         if let Ok(out) = Command::new("firewall-cmd").arg("--list-ports").output()
             && out.status.success() {
                 let ports = String::from_utf8_lossy(&out.stdout);
-                if port_list_allows_tcp(&ports, 7236) {
-                    return format!("OK (firewalld zone '{zone}' allows inbound TCP 7236)");
+                if port_list_allows_tcp(&ports, port) {
+                    return format!("OK (firewalld zone '{zone}' allows inbound TCP {port})");
                 }
                 return format!(
-                    "WARNING: firewalld zone '{zone}' may block inbound TCP 7236 (run: sudo firewall-cmd --add-port=7236/tcp --permanent && sudo firewall-cmd --reload)"
+                    "WARNING: firewalld zone '{zone}' may block inbound TCP {port} (run: sudo firewall-cmd --add-port={port}/tcp --permanent && sudo firewall-cmd --reload)"
                 );
             }
         return format!(
-            "firewalld active (zone '{zone}') — ensure inbound TCP 7236 is allowed for Miracast RTSP"
+            "firewalld active (zone '{zone}') — ensure inbound TCP {port} is allowed for {purpose}"
         );
     }
 
@@ -147,11 +161,10 @@ fn probe_firewall_rtsp_status() -> String {
         .status()
         .is_ok_and(|s| s.success());
     if ufw_active {
-        return "ufw active — ensure inbound TCP 7236 is allowed (run: sudo ufw allow 7236/tcp)"
-            .into();
+        return format!("ufw active — ensure inbound TCP {port} is allowed (run: sudo ufw allow {port}/tcp)");
     }
 
-    "OK (no active firewalld/ufw blocking TCP 7236)".into()
+    format!("OK (no active firewalld/ufw blocking TCP {port})")
 }
 
 fn read_os_pretty() -> String {

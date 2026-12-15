@@ -60,6 +60,9 @@ CUSTOM_CSS = """
     min-height: 42px;
     font-weight: 700;
 }
+.media-time {
+    min-width: 52px;
+}
 headerbar windowcontrols.start image.icon {
     -gtk-icon-size: 24px;
     min-width: 24px;
@@ -156,6 +159,25 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.bitrate_kbps = 18000
         self.wps_pin = ""
 
+        # DLNA media playback ("Play a File")
+        self.renderers: list[dict] = []
+        self.selected_renderer_id: str | None = None
+        self.media: dict = {"active": False}
+        self.pending_file: str | None = None
+        self.renderers_loaded = False
+        self._media_poll_busy = False
+        self._media_poll_tick = 0
+        self._seek_block_until = 0.0
+        self._seek_timer = 0
+        self._syncing_renderers = False
+        self.current_media_path: str | None = None
+        self.media_probe: dict | None = None
+        self._syncing_subs = False
+        # ffmpeg preparation of the current file and its chosen subtitle file ("" = off)
+        self.media_prepare: dict = {}
+        self.media_subtitle_choice: str | None = None
+        self._last_media_error: str | None = None
+
         self._build_ui()
         self._bootstrap_async()
         self._poll_source_id = GLib.timeout_add(500, self._schedule_poll)
@@ -244,6 +266,9 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.session_box.set_visible(False)
         box.append(self.session_box)
 
+        # 2b. Now Playing card for files playing on the TV (hidden unless active)
+        box.append(self._build_media_card())
+
         # 3. Available Displays list
         self.devices_group = Adw.PreferencesGroup(title="Available Displays")
         self.devices_list = Gtk.ListBox()
@@ -291,8 +316,577 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.connect_btn.connect("clicked", lambda _b: self._connect_selected())
         box.append(self.connect_btn)
 
+        # 6. Play a File: the TV fetches and plays it itself (DLNA), at full quality
+        box.append(self._build_play_group())
+
         toolbar.set_content(scroll)
         return Adw.NavigationPage(child=toolbar, title="Corpeti Cast", tag="main")
+
+    def _build_media_card(self) -> Gtk.Widget:
+        self.media_box = Gtk.ListBox()
+        self.media_box.add_css_class("boxed-list")
+        self.media_box.set_selection_mode(Gtk.SelectionMode.NONE)
+
+        self.media_row = Adw.ActionRow()
+        self.media_icon = Gtk.Image.new_from_icon_name("video-x-generic-symbolic")
+        self.media_icon.add_css_class("status-dot-live")
+        self.media_row.add_prefix(self.media_icon)
+        self.media_playpause_btn = Gtk.Button(icon_name="media-playback-pause-symbolic")
+        self.media_playpause_btn.add_css_class("flat")
+        self.media_playpause_btn.add_css_class("circular")
+        self.media_playpause_btn.set_valign(Gtk.Align.CENTER)
+        self.media_playpause_btn.connect("clicked", lambda _b: self._on_media_playpause())
+        self.media_row.add_suffix(self.media_playpause_btn)
+        stop_btn = Gtk.Button(icon_name="media-playback-stop-symbolic")
+        stop_btn.set_tooltip_text("Stop playing on the TV")
+        stop_btn.add_css_class("flat")
+        stop_btn.add_css_class("circular")
+        stop_btn.set_valign(Gtk.Align.CENTER)
+        stop_btn.connect("clicked", lambda _b: self._media_action({"action": "stop"}))
+        self.media_row.add_suffix(stop_btn)
+        self.media_box.append(self.media_row)
+
+        # Subtitle files next to the video (changing it restarts near the same spot: TVs resume at a keyframe)
+        self.media_subs_row = Adw.ComboRow(title="Subtitles")
+        self.media_subs_row.set_model(Gtk.StringList.new(["Off"]))
+        self.media_subs_row.connect("notify::selected", self._on_media_subtitle_selected)
+        self.media_subs_row.set_visible(False)
+        self.media_box.append(self.media_subs_row)
+
+        # ffmpeg fixes (a moment of preparation, then the TV plays a fixed copy)
+        self.media_audio_row = Adw.ComboRow(title="Audio")
+        self.media_audio_row.set_model(Gtk.StringList.new([]))
+        self.media_audio_row.connect("notify::selected", self._on_media_audio_selected)
+        self.media_audio_row.set_visible(False)
+        self.media_box.append(self.media_audio_row)
+
+        self.media_convert_row = Adw.SwitchRow(title="Convert Audio for the TV")
+        self.media_convert_row.connect("notify::active", self._on_media_convert_toggled)
+        self.media_convert_row.set_visible(False)
+        self.media_box.append(self.media_convert_row)
+
+        self.media_embed_row = Adw.SwitchRow(
+            title="Put Subtitles Inside the Video", subtitle="For TVs that don't show subtitle files"
+        )
+        self.media_embed_row.connect("notify::active", self._on_media_embed_toggled)
+        self.media_embed_row.set_visible(False)
+        self.media_box.append(self.media_embed_row)
+
+        # Subtitle tracks inside the file: the TV's own player switches them
+        self.media_tracks_row = Adw.ActionRow(subtitle="Switch them with the TV remote")
+        self.media_tracks_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
+        self.media_tracks_row.set_visible(False)
+        self.media_box.append(self.media_tracks_row)
+
+        seek_row = Gtk.ListBoxRow(activatable=False, selectable=False)
+        seek_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        seek_box.set_margin_start(12)
+        seek_box.set_margin_end(12)
+        seek_box.set_margin_top(4)
+        seek_box.set_margin_bottom(4)
+        self.media_pos_label = Gtk.Label(label="0:00")
+        self.media_pos_label.add_css_class("numeric")
+        self.media_pos_label.add_css_class("media-time")
+        self.media_pos_label.add_css_class("caption")
+        self.media_seek = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 1)
+        self.media_seek.set_draw_value(False)
+        self.media_seek.set_hexpand(True)
+        self.media_seek.connect("change-value", self._on_media_seek_changed)
+        self.media_dur_label = Gtk.Label(label="--:--")
+        self.media_dur_label.add_css_class("numeric")
+        self.media_dur_label.add_css_class("media-time")
+        self.media_dur_label.add_css_class("caption")
+        seek_box.append(self.media_pos_label)
+        seek_box.append(self.media_seek)
+        seek_box.append(self.media_dur_label)
+        seek_row.set_child(seek_box)
+        self.media_seek_row = seek_row
+        self.media_box.append(seek_row)
+
+
+        self.media_box.set_visible(False)
+        return self.media_box
+
+    def _build_play_group(self) -> Gtk.Widget:
+        self.play_group = Adw.PreferencesGroup(
+            title="Play a File",
+            description="Videos, music and photos play on the TV or speaker itself, "
+            "at their full quality. Its remote control works too.",
+        )
+        self.renderer_row = Adw.ComboRow(title="Play on")
+        self.renderer_row.set_use_subtitle(True)  # long TV names fit below the title
+        self.renderer_row.set_model(Gtk.StringList.new(["Searching..."]))
+        self.renderer_row.set_sensitive(False)
+        self.renderer_row.connect("notify::selected", self._on_renderer_selected)
+        self.play_group.add(self.renderer_row)
+
+        self.pending_row = Adw.ActionRow()
+        self.pending_row.add_prefix(Gtk.Image.new_from_icon_name("media-playback-start-symbolic"))
+        pending_play = Gtk.Button(label="Play")
+        pending_play.add_css_class("suggested-action")
+        pending_play.set_valign(Gtk.Align.CENTER)
+        pending_play.connect("clicked", lambda _b: self._play_pending())
+        self.pending_row.add_suffix(pending_play)
+        self.pending_row.set_visible(False)
+        self.play_group.add(self.pending_row)
+
+        self.choose_file_row = Adw.ActionRow(title="Choose a File...", activatable=True)
+        self.choose_file_row.add_prefix(Gtk.Image.new_from_icon_name("document-open-symbolic"))
+        self.choose_file_row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        self.choose_file_row.connect("activated", lambda _r: self.choose_file())
+        self.choose_file_row.set_sensitive(False)
+        self.play_group.add(self.choose_file_row)
+        return self.play_group
+
+    # ── Play a File (DLNA) ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _fmt_time(secs) -> str:
+        if secs is None:
+            return "--:--"
+        secs = int(secs)
+        h, rem = divmod(secs, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+    @staticmethod
+    def _media_kind(path: str) -> str:
+        ctype, _uncertain = Gio.content_type_guess(path, None)
+        mime = Gio.content_type_get_mime_type(ctype) or ""
+        return mime.split("/", 1)[0] if "/" in mime else ""
+
+    @staticmethod
+    def _renderer_kinds(r: dict) -> set[str]:
+        mimes = r.get("sink_mimes") or []
+        if not mimes:
+            return {"video", "audio", "image"}  # it did not say: assume it plays everything
+        return {m.split("/", 1)[0] for m in mimes if m.split("/", 1)[0] in ("video", "audio", "image")}
+
+    def _renderer_summary(self, r: dict) -> str:
+        kinds = self._renderer_kinds(r)
+        names = [n for k, n in (("video", "video"), ("audio", "music"), ("image", "photos")) if k in kinds]
+        what = ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1] if names else "media"
+        return f"{r.get('name', 'It')} plays {what}"
+
+    def _selected_renderer(self) -> dict | None:
+        return next((r for r in self.renderers if r.get("id") == self.selected_renderer_id), None)
+
+    def _refresh_renderers(self) -> None:
+        def worker():
+            self.daemon.ensure_running()
+            resp = self.daemon.request({"cmd": "list_renderers", "duration_secs": 3}, timeout=20.0)
+            GLib.idle_add(self._apply_renderers, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_renderers(self, resp: dict | None) -> bool:
+        if not isinstance(resp, dict) or resp.get("status") != "renderers":
+            if not self.renderers_loaded:
+                self.renderers_loaded = True
+                self._render_renderers()
+            return False
+        self.renderers = resp.get("renderers") or []
+        self.renderers_loaded = True
+        ids = [r.get("id") for r in self.renderers]
+        if self.selected_renderer_id not in ids:
+            self.selected_renderer_id = self._default_renderer_id()
+        self._render_renderers()
+        self._maybe_play_pending()
+        return False
+
+    def _default_renderer_id(self) -> str | None:
+        # The display picked for screen casting, if it also plays files; else the first that plays video.
+        sel = next((d for d in self.devices if d.get("id") == self.selected_device_id), None)
+        if sel and sel.get("ip"):
+            for r in self.renderers:
+                if r.get("ip") == sel.get("ip"):
+                    return r.get("id")
+        for r in self.renderers:
+            if "video" in self._renderer_kinds(r):
+                return r.get("id")
+        return self.renderers[0].get("id") if self.renderers else None
+
+    def _render_renderers(self) -> None:
+        self._syncing_renderers = True
+        if not self.renderers:
+            label = "Searching..." if not self.renderers_loaded else "No TV or speaker found"
+            self.renderer_row.set_model(Gtk.StringList.new([label]))
+            self.renderer_row.set_sensitive(False)
+            self.choose_file_row.set_subtitle("" if not self.renderers_loaded else "Turn on the TV, then refresh")
+            self.choose_file_row.set_sensitive(False)
+        else:
+            names = [r.get("name") or r.get("ip", "?") for r in self.renderers]
+            self.renderer_row.set_model(Gtk.StringList.new(names))
+            ids = [r.get("id") for r in self.renderers]
+            idx = ids.index(self.selected_renderer_id) if self.selected_renderer_id in ids else 0
+            self.renderer_row.set_selected(idx)
+            self.choose_file_row.set_subtitle(GLib.markup_escape_text(self._renderer_summary(self.renderers[idx])))
+            self.renderer_row.set_sensitive(True)
+            self.choose_file_row.set_sensitive(True)
+        self._syncing_renderers = False
+
+    def _on_renderer_selected(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._syncing_renderers or not self.renderers:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(self.renderers):
+            self.selected_renderer_id = self.renderers[idx].get("id")
+            self.choose_file_row.set_subtitle(GLib.markup_escape_text(self._renderer_summary(self.renderers[idx])))
+
+    def choose_file(self) -> None:
+        if hasattr(Gtk, "FileDialog"):
+            dialog = Gtk.FileDialog(title="Play a File on the TV")
+            filt = Gtk.FileFilter()
+            filt.set_name("Videos, music and photos")
+            for mime in ("video/*", "audio/*", "image/*"):
+                filt.add_mime_type(mime)
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(filt)
+            dialog.set_filters(filters)
+            dialog.set_default_filter(filt)
+            dialog.open(self, None, self._on_file_chosen)
+        else:  # GTK < 4.10
+            chooser = Gtk.FileChooserNative.new("Play a File on the TV", self, Gtk.FileChooserAction.OPEN, None, None)
+            chooser.connect("response", self._on_native_file_chosen)
+            chooser.show()
+            self._native_chooser = chooser
+
+    def _on_file_chosen(self, dialog, result) -> None:
+        try:
+            gfile = dialog.open_finish(result)
+        except GLib.Error:
+            return  # cancelled
+        if gfile is not None:
+            self._play_gfile(gfile)
+
+    def _on_native_file_chosen(self, chooser, response) -> None:
+        if response == Gtk.ResponseType.ACCEPT and chooser.get_file() is not None:
+            self._play_gfile(chooser.get_file())
+        self._native_chooser = None
+
+    def _play_gfile(self, gfile: Gio.File) -> None:
+        path = gfile.get_path()
+        if not path:
+            self._show_error("Only files on this computer can be played (not network or cloud locations).")
+            return
+        self.play_path(path)
+
+    def open_paths(self, paths: list[str]) -> None:
+        """Files passed on the command line ("Open With Corpeti Cast")."""
+        if not paths:
+            return
+        self.pending_file = paths[0]
+        if self.renderers_loaded:
+            self._maybe_play_pending()
+        else:
+            self._show_pending()
+
+    def _show_pending(self) -> None:
+        if not self.pending_file:
+            self.pending_row.set_visible(False)
+            return
+        self.pending_row.set_title(GLib.markup_escape_text(os.path.basename(self.pending_file)))
+        self.pending_row.set_subtitle("Choose where to play it, then press Play")
+        self.pending_row.set_visible(True)
+
+    def _maybe_play_pending(self) -> None:
+        if not self.pending_file:
+            return
+        kind = self._media_kind(self.pending_file)
+        able = [r for r in self.renderers if kind in self._renderer_kinds(r)]
+        if len(able) == 1:
+            # Only one player can play it: no need to ask.
+            self.selected_renderer_id = able[0].get("id")
+            self._render_renderers()
+            self._play_pending()
+        else:
+            self._show_pending()
+
+    def _play_pending(self) -> None:
+        path, self.pending_file = self.pending_file, None
+        self.pending_row.set_visible(False)
+        if path:
+            self.play_path(path)
+
+    def play_path(
+        self, path: str, subtitle: str | None = None, prepare: dict | None = None, resume: bool = False
+    ) -> None:
+        """Plays `path`; `subtitle` None = automatic, "" = none, else a subtitle file.
+        `prepare` asks ffmpeg for a fixed copy first; `resume` starts where the TV is now."""
+        renderer = self._selected_renderer()
+        if renderer is None:
+            self.pending_file = path
+            self._show_pending()
+            self._show_error("No TV or speaker found to play the file on. Turn it on and press refresh.")
+            return
+        kind = self._media_kind(path)
+        if kind and kind not in self._renderer_kinds(renderer):
+            what = {"video": "videos", "audio": "music", "image": "photos"}.get(kind, f"{kind} files")
+            self.pending_file = path
+            self._show_pending()
+            self._show_error(f"{renderer.get('name', 'This player')} can't play {what}. Choose another player.")
+            return
+        self._clear_error()
+        if path != self.current_media_path:
+            self.media_probe = None
+        self.current_media_path = path
+        self.media_prepare = dict(prepare or {})
+        self.media_subtitle_choice = subtitle
+        self._last_media_error = None
+        title = os.path.splitext(os.path.basename(path))[0]
+        self.media = {"active": True, "title": title, "renderer_name": renderer.get("name"), "state": "transitioning"}
+        self._apply_media_ui()
+        request = {"cmd": "play_media", "path": path, "renderer": renderer.get("id"), "resume": resume}
+        if subtitle is not None:
+            request["subtitle"] = subtitle
+        if any(self.media_prepare.values()):
+            request["prepare"] = self.media_prepare
+            self.media["prepare_progress"] = 0
+
+        def worker():
+            self.daemon.ensure_running()
+            if self.media_probe is None:
+                probe = self.daemon.request({"cmd": "probe_media", "path": path}, timeout=15.0)
+                if isinstance(probe, dict) and probe.get("status") == "media_probe":
+                    GLib.idle_add(self._apply_probe, path, probe.get("probe") or {})
+            resp = self.daemon.request(request, timeout=30.0)
+            if not isinstance(resp, dict):
+                GLib.idle_add(self._show_error, "Could not reach corpeti-castd daemon.")
+            elif resp.get("status") == "error":
+                GLib.idle_add(self._show_error, resp.get("message", "Playback failed"))
+            GLib.idle_add(self._schedule_media_poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_probe(self, path: str, probe: dict) -> bool:
+        if path != self.current_media_path:
+            return False
+        self.media_probe = probe
+        self._syncing_subs = True
+        names = ["Off"] + [os.path.basename(p) for p in probe.get("external_subtitles") or []]
+        self.media_subs_row.set_model(Gtk.StringList.new(names))
+        self._syncing_subs = False
+        tracks = probe.get("tracks") or []
+
+        def label(t: dict) -> str:
+            return t.get("title") or (t.get("language") or "").upper() or t.get("codec", "?")
+
+        audio = [t for t in tracks if t.get("kind") == "audio"]
+        subs = [label(t) for t in tracks if t.get("kind") == "subtitle"]
+        self._syncing_subs = True
+        self.media_audio_row.set_model(
+            Gtk.StringList.new([f"{i + 1}. {label(t)} · {self._audio_desc(t)}" for i, t in enumerate(audio)])
+        )
+        self._syncing_subs = False
+        parts = []
+        if subs:
+            parts.append(f"{len(subs)} subtitle track{'s' if len(subs) > 1 else ''} inside: " + ", ".join(subs))
+        self.media_tracks_row.set_title(GLib.markup_escape_text(" · ".join(parts)))
+        self._apply_media_ui()
+        return False
+
+    @staticmethod
+    def _audio_desc(t: dict) -> str:
+        names = {"dts": "DTS", "truehd": "TrueHD", "eac3": "E-AC-3", "ac3": "AC-3", "aac": "AAC", "mp3": "MP3",
+                 "opus": "Opus", "vorbis": "Vorbis", "flac": "FLAC"}
+        codec = names.get(t.get("codec", ""), (t.get("codec") or "?").upper())
+        ch = t.get("channels")
+        layout = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(ch, f"{ch} ch" if ch else "")
+        return f"{codec} {layout}".strip()
+
+    def _audio_tracks(self) -> list[dict]:
+        return [t for t in (self.media_probe or {}).get("tracks") or [] if t.get("kind") == "audio"]
+
+    def _default_audio_index(self) -> int:
+        audio = self._audio_tracks()
+        return next((i for i, t in enumerate(audio) if t.get("default")), 0)
+
+    def _current_subtitle_path(self) -> str:
+        """Subtitle file in use: the one chosen here, else the first found next to the video."""
+        if self.media_subtitle_choice is not None:
+            return self.media_subtitle_choice
+        files = (self.media_probe or {}).get("external_subtitles") or []
+        return files[0] if files else ""
+
+    def _restart_media(self, subtitle: str | None = None, **changes) -> None:
+        """Plays the current file again with other options, from where the TV is."""
+        if not self.current_media_path:
+            return
+        prepare = dict(self.media_prepare)
+        prepare.update(changes)
+        if prepare.get("audio_track") == self._default_audio_index():
+            prepare["audio_track"] = None
+        sub = subtitle if subtitle is not None else self._current_subtitle_path()
+        if not sub:
+            prepare["embed_subtitles"] = False
+        self.play_path(self.current_media_path, subtitle=sub, prepare=prepare, resume=True)
+
+    def _on_media_subtitle_selected(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._syncing_subs or not self.media_probe or not self.current_media_path:
+            return
+        files = self.media_probe.get("external_subtitles") or []
+        idx = row.get_selected()
+        choice = "" if idx == 0 or idx > len(files) else files[idx - 1]
+        if choice == self._current_subtitle_path():
+            return
+        self._restart_media(subtitle=choice)
+
+    def _on_media_audio_selected(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._syncing_subs or not self.media_probe:
+            return
+        idx = row.get_selected()
+        current = self.media_prepare.get("audio_track")
+        if idx == (current if current is not None else self._default_audio_index()):
+            return
+        self._restart_media(audio_track=idx)
+
+    def _on_media_convert_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._syncing_subs or bool(self.media_prepare.get("convert_audio")) == row.get_active():
+            return
+        self._restart_media(convert_audio=row.get_active())
+
+    def _on_media_embed_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._syncing_subs or bool(self.media_prepare.get("embed_subtitles")) == row.get_active():
+            return
+        self._restart_media(embed_subtitles=row.get_active())
+
+    def _media_action(self, action: dict) -> None:
+        def worker():
+            resp = self.daemon.request({"cmd": "media_control", "action": action}, timeout=10.0)
+            if isinstance(resp, dict) and resp.get("status") == "error":
+                GLib.idle_add(self._show_error, resp.get("message", "The TV did not respond"))
+            GLib.idle_add(self._schedule_media_poll)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_media_playpause(self) -> None:
+        playing = self.media.get("state") in ("playing", "transitioning")
+        self.media["state"] = "paused" if playing else "playing"
+        self._apply_media_ui()
+        self._media_action({"action": "pause" if playing else "resume"})
+
+    def _on_media_seek_changed(self, scale: Gtk.Scale, _scroll, value: float) -> bool:
+        self._seek_block_until = time.monotonic() + 3.0
+        self.media_pos_label.set_label(self._fmt_time(max(0, value)))
+        if self._seek_timer:
+            GLib.source_remove(self._seek_timer)
+
+        def fire():
+            self._seek_timer = 0
+            self._media_action({"action": "seek", "secs": int(max(0, scale.get_value()))})
+            return False
+
+        self._seek_timer = GLib.timeout_add(350, fire)
+        return False
+
+    def _schedule_media_poll(self) -> bool:
+        if self._media_poll_busy:
+            return False
+        self._media_poll_busy = True
+
+        def worker():
+            resp = self.daemon.request({"cmd": "get_media_status"}, timeout=8.0)
+            GLib.idle_add(self._apply_media_poll, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _apply_media_poll(self, resp: dict | None) -> bool:
+        self._media_poll_busy = False
+        if isinstance(resp, dict) and resp.get("status") == "media_status":
+            self.media = resp.get("media") or {"active": False}
+            err = self.media.get("error")
+            if not self.media.get("active") and err and err != self._last_media_error:
+                self._last_media_error = err
+                self._show_error(err)
+            self._apply_media_ui()
+        return False
+
+    def _apply_media_ui(self) -> None:
+        m = self.media
+        if not m.get("active"):
+            self.media_box.set_visible(False)
+            return
+        self.media_box.set_visible(True)
+        state = m.get("state") or "unknown"
+        where = m.get("renderer_name") or "TV"
+        label = {
+            "playing": "Playing",
+            "paused": "Paused",
+            "stopped": "Stopped",
+            "transitioning": "Starting",
+            "no_media": "Stopped",
+        }.get(state, "Playing")
+        self.media_row.set_title(GLib.markup_escape_text(m.get("title") or "Media"))
+        preparing = m.get("prepare_progress")
+        if preparing is not None:
+            self.media_row.set_subtitle(GLib.markup_escape_text(f"Preparing for {where}… {preparing}%"))
+        elif m.get("error"):
+            self.media_row.set_subtitle(GLib.markup_escape_text(f"Lost contact with {where}"))
+        else:
+            self.media_row.set_subtitle(GLib.markup_escape_text(f"{label} on {where}"))
+        mime = m.get("mime") or ""
+        icon = {"audio": "audio-x-generic-symbolic", "image": "image-x-generic-symbolic"}.get(
+            mime.split("/", 1)[0], "video-x-generic-symbolic"
+        )
+        self.media_icon.set_from_icon_name(icon)
+        playing = state in ("playing", "transitioning")
+        self.media_playpause_btn.set_icon_name(
+            "media-playback-pause-symbolic" if playing else "media-playback-start-symbolic"
+        )
+        self.media_playpause_btn.set_tooltip_text("Pause" if playing else "Play")
+
+        dur = m.get("duration_secs")
+        pos = m.get("position_secs")
+        self.media_seek_row.set_visible(not mime.startswith("image/"))
+        self.media_seek.set_sensitive(bool(dur) and preparing is None)
+        self.media_playpause_btn.set_sensitive(preparing is None)
+        self.media_dur_label.set_label(self._fmt_time(dur))
+        if time.monotonic() >= self._seek_block_until:
+            self.media_seek.set_range(0, max(1, dur or 1))
+            self.media_seek.set_value(pos or 0)
+            self.media_pos_label.set_label(self._fmt_time(pos or 0))
+
+        # Subtitle/track rows only describe the file this window started.
+        same_file = bool(self.current_media_path) and os.path.splitext(
+            os.path.basename(self.current_media_path)
+        )[0] == m.get("title")
+        probe = self.media_probe if same_file else None
+        sub_files = (probe or {}).get("external_subtitles") or []
+        self.media_subs_row.set_visible(bool(sub_files))
+        settled = state != "transitioning" or preparing is not None
+        self._syncing_subs = True
+        if sub_files and settled:
+            # Embedded subtitles are not sent as a file, so the choice made here is the truth.
+            current = (
+                os.path.basename(self._current_subtitle_path())
+                if self.media_prepare.get("embed_subtitles")
+                else m.get("subtitle")
+            )
+            names = [os.path.basename(p) for p in sub_files]
+            idx = names.index(current) + 1 if current in names else 0
+            if self.media_subs_row.get_selected() != idx:
+                self.media_subs_row.set_selected(idx)
+        # ffmpeg fixes: only with track information (ffprobe) and for videos
+        audio = self._audio_tracks() if probe and mime.startswith("video/") else []
+        self.media_audio_row.set_visible(len(audio) > 1)
+        chosen = self.media_prepare.get("audio_track")
+        chosen = chosen if chosen is not None else self._default_audio_index()
+        if audio and self.media_audio_row.get_selected() != chosen:
+            self.media_audio_row.set_selected(chosen)
+        self.media_convert_row.set_visible(bool(audio))
+        if audio:
+            track = audio[min(chosen, len(audio) - 1)]
+            if track.get("codec") in ("dts", "truehd", "mlp"):
+                hint = f"{self._audio_desc(track)}: many TVs can't play it. No sound? Turn this on."
+            else:
+                hint = "No sound? Converts the audio to AAC first (takes a moment)"
+            self.media_convert_row.set_subtitle(GLib.markup_escape_text(hint))
+            self.media_convert_row.set_active(bool(self.media_prepare.get("convert_audio")))
+        self.media_embed_row.set_visible(bool(audio) and bool(self._current_subtitle_path()))
+        self.media_embed_row.set_active(bool(self.media_prepare.get("embed_subtitles")))
+        self._syncing_subs = False
+        self.media_tracks_row.set_visible(bool(probe) and bool(self.media_tracks_row.get_title()))
 
     def _build_advanced_page(self) -> Adw.NavigationPage:
         toolbar = Adw.ToolbarView()
@@ -481,6 +1075,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._apply_scan_result, scanned)
 
         threading.Thread(target=worker, daemon=True).start()
+        self._refresh_renderers()
 
     def _apply_bootstrap(self, diag, mons, devs) -> bool:
         if isinstance(diag, dict) and diag.get("status") == "diagnostics":
@@ -518,6 +1113,9 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self._syncing_widgets = False
 
     def _schedule_poll(self) -> bool:
+        self._media_poll_tick += 1
+        if self._media_poll_tick % 2 == 0:
+            self._schedule_media_poll()
         if self._poll_busy:
             return True
         self._poll_busy = True
@@ -556,6 +1154,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         if self.scanning:
             return
         self._set_scanning(True)
+        self._refresh_renderers()
 
         def worker():
             self.daemon.ensure_running()
@@ -987,9 +1586,17 @@ class CorpetiCastApp(Adw.Application):
     def __init__(self):
         super().__init__(
             application_id=APP_ID,
-            flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self.window: CorpetiCastWindow | None = None
+        self.add_main_option(
+            "choose-file",
+            0,
+            GLib.OptionFlags.NONE,
+            GLib.OptionArg.NONE,
+            "Open the file chooser to play a file on the TV",
+            None,
+        )
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -1008,6 +1615,22 @@ class CorpetiCastApp(Adw.Application):
         if self.window is None:
             self.window = CorpetiCastWindow(self)
         self.window.present()
+
+    def do_command_line(self, cmdline: Gio.ApplicationCommandLine) -> int:
+        """Also runs in the first instance when the app is launched again (Open With, extension)."""
+        self.activate()
+        paths = []
+        for arg in cmdline.get_arguments()[1:]:
+            if arg.startswith("-"):
+                continue
+            path = cmdline.create_file_for_arg(arg).get_path()
+            if path:
+                paths.append(path)
+        if paths:
+            self.window.open_paths(paths)
+        elif cmdline.get_options_dict().contains("choose-file"):
+            self.window.choose_file()
+        return 0
 
 
 def main() -> int:

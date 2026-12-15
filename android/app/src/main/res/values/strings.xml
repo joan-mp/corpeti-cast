@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Corpeti Cast</string>
+    <string name="play_on_tv">Play on TV</string>
 </resources>

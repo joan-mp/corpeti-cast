@@ -28,6 +28,11 @@ See [docs/PERFORMANCE_STUDY.md](docs/PERFORMANCE_STUDY.md) for the bottleneck st
   - Registers your casted TV directly in PipeWire as a selectable output device (with TV name, display icon, and system volume slider control).
   - Switch between laptop speakers/headphones and the TV directly from the **GNOME top-right volume picker** — zero competing in-app audio toggles.
   - Streams uncompressed **48 kHz 16-bit LPCM (0 ms codec latency)** or **AAC-LC**, and automatically restores your speakers on disconnect.
+- **Play Files on the TV (DLNA/UPnP)**:
+  - Send a video, song or photo to any DLNA/UPnP media player (most smart TVs, many speakers). The TV plays the file itself at full quality instead of mirroring the screen, and its remote works.
+  - Subtitle files next to the video (`Movie.srt`, `Movie.en.srt`, `.vtt`, `.ass`) are sent along. Audio and subtitle tracks inside the file are chosen with the TV remote.
+  - With `ffmpeg` installed you can also, per file: choose which audio track the TV plays, convert audio the TV can't decode (e.g. DTS, TrueHD) to AAC, or put the subtitles inside the video for TVs that ignore subtitle files. The video is copied, never re-encoded.
+  - From the app ("Play a File"), the Files "Open With" menu, the GNOME Quick Settings tile, the CLI, and the Android app (share a video to it).
 - **Native GNOME Desktop Integration**:
   - Clean **GTK4 + libadwaita** desktop app (`corpeti-cast-gui`) with standard GNOME window controls, rounded corners, and main-screen mode switcher.
   - Minimal **GNOME Shell Quick Settings** menu tile (device list, Extend/Mirror/Window live toggle, Settings, Disconnect).
@@ -77,6 +82,8 @@ sudo pacman -S gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad \
   gst-plugin-pipewire libpulse gtk4 libadwaita python-gobject
 ```
 
+Optional: **ffmpeg** (Fedora `ffmpeg-free`, Ubuntu/Debian/Arch `ffmpeg`) lists the tracks inside a file and fixes its audio or subtitles for TVs before playing it.
+
 ---
 
 ## Firewall Configuration
@@ -95,6 +102,13 @@ Miracast receivers connect **inbound** to your PC on **TCP port 7236** (WFD RTSP
   sudo ufw allow 7236/tcp
   sudo ufw allow 5353/udp
   ```
+
+Playing files on the TV also needs **inbound TCP 7280** (the TV downloads the file from your PC):
+
+```bash
+sudo firewall-cmd --add-port=7280/tcp --permanent && sudo firewall-cmd --reload   # firewalld
+sudo ufw allow 7280/tcp                                                           # ufw
+```
 
 Run `corpeti-cast diag` after installing to verify GPU encoding, PipeWire, Mutter/Portal, and firewall readiness automatically.
 
@@ -167,6 +181,36 @@ corpeti-cast status --watch
 corpeti-cast stop
 ```
 
+### Playing Files on the TV
+
+```bash
+# TVs and speakers that can play files (DLNA/UPnP media players)
+corpeti-cast renderers
+
+# Play a file (with only one capable player it is picked automatically)
+corpeti-cast play Movie.mkv --to "LG"
+
+# What is inside: audio tracks, subtitles, and subtitle files next to it
+corpeti-cast media info Movie.mkv
+
+# Choose a subtitle file, or send none
+corpeti-cast play Movie.mkv --subtitle Movie.es.srt
+corpeti-cast play Movie.mkv --no-subtitles
+
+# Needs ffmpeg: play audio track 2, converted to AAC, with the subtitles inside the video
+corpeti-cast play Movie.mkv --audio 2 --convert-audio --embed-subtitles
+
+# Control it
+corpeti-cast media pause | resume | stop | status
+corpeti-cast media seek 1:02:30
+corpeti-cast media volume 25
+```
+
+With `--audio`, `--convert-audio` or `--embed-subtitles`, ffmpeg first writes a fixed copy to
+`~/.cache/corpeti-cast/prepared/` (`media status` shows the progress). Only the audio is re-encoded, so
+this takes seconds to a few minutes depending on the file size and disk speed. The copy is deleted as
+soon as it is opened and its space is freed when playback stops.
+
 ### Tuning Latency
 The local encode/mux/pace path is a few milliseconds; most remaining delay is TV-side buffering:
 - `--playout-ms <6–500>` (default `20`): how far video PTS leads PCR. Lower = less TV buffering; increase (e.g. `40`–`60`) on congested 2.4 GHz Wi-Fi if you see stutter.
@@ -204,6 +248,7 @@ corpeti-cast/
 │   ├── corpeti-wfd/      # WFD RTSP 1.0 (M1–M16), MS-MICE signaling, Wi-Fi P2P NM D-Bus
 │   ├── corpeti-media/    # Dynamic VA-API/HEVC encoder, Mutter/Portal capture, PipeWire audio, Dash to Panel sync
 │   ├── corpeti-sink/     # Built-in Miracast Sink simulator & autonomous benchmark suite
+│   ├── corpeti-dlna/     # DLNA/UPnP media players: discovery, AVTransport control, file server
 │   ├── corpeti-daemon/      # `corpeti-castd` background daemon & Unix socket JSON-RPC server
 │   ├── corpeti-cli/         # `corpeti-cast` CLI
 │   └── corpeti-android-ffi/ # Android JNI bridge (`libcorpeti_android.so`)

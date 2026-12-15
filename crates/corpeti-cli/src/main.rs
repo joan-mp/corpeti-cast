@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use corpeti_core::{
+    MediaAction,
     AudioCodec, AudioRoutingMode, CastDevice, SinkLatencyMode, CastSessionConfig, DaemonRequest, DaemonResponse,
     DisplayMode, MonitorPosition, QualityPreset, SessionState, VideoCodec, VideoEncodeConfig,
 };
@@ -78,6 +79,53 @@ enum PresetArg {
     CrispText,
     Pro1440p60,
     Compat720p60,
+}
+
+#[derive(Subcommand, Debug)]
+enum MediaCmd {
+    Pause,
+    Resume,
+    Stop,
+    /// List a file's audio and subtitle tracks and the subtitle files next to it
+    Info { file: PathBuf },
+    /// Show what is playing
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Jump to a position: seconds, MM:SS or H:MM:SS
+    Seek {
+        #[arg(value_parser = parse_media_time)]
+        position: u64,
+    },
+    /// Set the player volume (0-100)
+    Volume {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=100))]
+        level: u8,
+    },
+}
+
+fn parse_media_time(s: &str) -> Result<u64, String> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!("expected seconds, MM:SS or H:MM:SS, got '{s}'"));
+    }
+    parts.iter().try_fold(0u64, |acc, p| {
+        p.parse::<u64>().map(|v| acc * 60 + v).map_err(|_| format!("expected seconds, MM:SS or H:MM:SS, got '{s}'"))
+    })
+}
+
+fn fmt_media_time(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "--:--".into(), corpeti_core::dlna::renderer::format_time)
+}
+
+fn print_response(resp: &DaemonResponse) -> Result<()> {
+    match resp {
+        DaemonResponse::Ok { message } => println!("{message}"),
+        DaemonResponse::Error { message } => anyhow::bail!("{message}"),
+        other => println!("{other:?}"),
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
@@ -174,6 +222,45 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         notes: bool,
     },
+    /// Play a video, music or photo file on a TV or speaker (DLNA). The TV plays the file
+    /// itself at full quality; control it with `corpeti-cast media` or the TV remote.
+    Play {
+        /// Media file to play
+        file: PathBuf,
+        /// Media player name, IP or id (default: the only one found; see `renderers`)
+        #[arg(long)]
+        to: Option<String>,
+        /// External subtitle file (default: the first one next to the video, e.g. Movie.en.srt)
+        #[arg(long, conflicts_with = "no_subtitles")]
+        subtitle: Option<PathBuf>,
+        /// Do not send a subtitle file
+        #[arg(long)]
+        no_subtitles: bool,
+        /// Play this audio track (number from `media info`); uses ffmpeg
+        #[arg(long, value_name = "N")]
+        audio: Option<usize>,
+        /// Convert the audio to AAC for TVs that play no sound (DTS, TrueHD...); uses ffmpeg
+        #[arg(long)]
+        convert_audio: bool,
+        /// Put the subtitle file inside the video, for TVs that ignore subtitle files; uses ffmpeg
+        #[arg(long, conflicts_with = "no_subtitles")]
+        embed_subtitles: bool,
+        /// Start at this time (seconds, MM:SS or H:MM:SS)
+        #[arg(long, value_name = "TIME", value_parser = parse_media_time)]
+        start_at: Option<u64>,
+    },
+    /// Control the file playing on the TV: pause | resume | stop | status | seek <[H:]MM:SS> | volume <0-100>
+    Media {
+        #[command(subcommand)]
+        action: MediaCmd,
+    },
+    /// List DLNA media players (TVs, speakers) on the network
+    Renderers {
+        #[arg(short, long, default_value_t = 3)]
+        duration: u64,
+        #[arg(long)]
+        json: bool,
+    },
     /// Freeze the current frame on the TV ("Hold Slide") while you freely edit on your laptop
     Freeze {
         #[arg(value_enum)]
@@ -248,6 +335,7 @@ async fn main() -> Result<()> {
                 d.wifi_p2p_interface.as_deref().unwrap_or("none")
             );
             println!("Firewall (RTSP 7236):   {}", d.firewall_rtsp_status);
+            println!("Firewall (media files): {}", d.firewall_media_status);
         }
         Commands::Monitors => {
             let mons = DisplayManager::list_monitors().await?;
@@ -507,6 +595,128 @@ async fn main() -> Result<()> {
                     if let Some(n) = plan.laptop_notes_url {
                         println!("Opened Presenter Notes on laptop: {}", n);
                     }
+                }
+            }
+        }
+        Commands::Play { file, to, subtitle, no_subtitles, audio, convert_audio, embed_subtitles, start_at } => {
+            if audio == Some(0) {
+                anyhow::bail!("audio tracks are numbered from 1 (see `corpeti-cast media info FILE`)");
+            }
+            let prepare = corpeti_core::MediaPrepare {
+                audio_track: audio.map(|n| n - 1),
+                convert_audio,
+                embed_subtitles,
+            };
+            let prepare = prepare.is_needed().then_some(prepare);
+            let path = std::fs::canonicalize(&file).with_context(|| format!("cannot open {}", file.display()))?;
+            let subtitle = match (subtitle, no_subtitles) {
+                (_, true) => Some(String::new()),
+                (Some(s), _) => Some(
+                    std::fs::canonicalize(&s)
+                        .with_context(|| format!("cannot open {}", s.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (None, false) => None,
+            };
+            println!("Starting playback (searching for the TV if needed)...");
+            let resp = client
+                .request(&DaemonRequest::PlayMedia {
+                    path: path.to_string_lossy().into_owned(),
+                    renderer: to,
+                    subtitle,
+                    prepare,
+                    start_at,
+                    resume: false,
+                })
+                .await?;
+            print_response(&resp)?;
+        }
+        Commands::Media { action } => {
+            let action = match action {
+                MediaCmd::Status { json } => {
+                    let resp = client.request(&DaemonRequest::GetMediaStatus).await?;
+                    let DaemonResponse::MediaStatus { media } = resp else { return print_response(&resp) };
+                    if json {
+                        println!("{}", serde_json::to_string(&media)?);
+                    } else if !media.active {
+                        match media.error {
+                            Some(e) => println!("Failed: {e}"),
+                            None => println!("Nothing is playing"),
+                        }
+                    } else if let Some(p) = media.prepare_progress {
+                        println!(
+                            "Preparing {} for {}: {p}%",
+                            media.title.as_deref().unwrap_or("?"),
+                            media.renderer_name.as_deref().unwrap_or("?")
+                        );
+                    } else {
+                        println!(
+                            "{} on {}: {:?}  {} / {}{}",
+                            media.title.as_deref().unwrap_or("?"),
+                            media.renderer_name.as_deref().unwrap_or("?"),
+                            media.state.unwrap_or(corpeti_core::dlna::TransportState::Unknown),
+                            fmt_media_time(media.position_secs),
+                            fmt_media_time(media.duration_secs),
+                            media.volume.map(|v| format!("  volume {v}")).unwrap_or_default()
+                        );
+                        if let Some(e) = media.error {
+                            println!("warning: {e}");
+                        }
+                    }
+                    return Ok(());
+                }
+                MediaCmd::Info { file } => {
+                    let path = std::fs::canonicalize(&file).with_context(|| format!("cannot open {}", file.display()))?;
+                    let resp = client
+                        .request(&DaemonRequest::ProbeMedia { path: path.to_string_lossy().into_owned() })
+                        .await?;
+                    let DaemonResponse::MediaProbe { probe } = resp else { return print_response(&resp) };
+                    println!("Length: {}", fmt_media_time(probe.duration_secs));
+                    let mut audio_no = 0;
+                    for t in &probe.tracks {
+                        let kind = if t.kind == "audio" {
+                            audio_no += 1;
+                            format!("audio {audio_no}")
+                        } else {
+                            t.kind.clone()
+                        };
+                        println!(
+                            "  {:<9} {:<8} {:<5}{}{}{}",
+                            kind,
+                            t.codec,
+                            t.language.as_deref().unwrap_or("-"),
+                            t.channels.map(|c| format!(" {c}ch")).unwrap_or_default(),
+                            t.title.as_deref().map(|x| format!(" \"{x}\"")).unwrap_or_default(),
+                            if t.default { " (default)" } else { "" }
+                        );
+                    }
+                    if probe.tracks.is_empty() {
+                        println!("  (install ffprobe to list the tracks inside the file)");
+                    }
+                    for s in &probe.external_subtitles {
+                        println!("  subtitle file: {s}");
+                    }
+                    return Ok(());
+                }
+                MediaCmd::Pause => MediaAction::Pause,
+                MediaCmd::Resume => MediaAction::Resume,
+                MediaCmd::Stop => MediaAction::Stop,
+                MediaCmd::Seek { position } => MediaAction::Seek { secs: position },
+                MediaCmd::Volume { level } => MediaAction::Volume { level },
+            };
+            print_response(&client.request(&DaemonRequest::MediaControl { action }).await?)?;
+        }
+        Commands::Renderers { duration, json } => {
+            let resp = client.request(&DaemonRequest::ListRenderers { duration_secs: duration }).await?;
+            let DaemonResponse::Renderers { renderers } = resp else { return print_response(&resp) };
+            if json {
+                println!("{}", serde_json::to_string(&renderers)?);
+            } else if renderers.is_empty() {
+                println!("No DLNA media players found");
+            } else {
+                for r in renderers {
+                    println!("{:<40} {:<16} {}", r.name, r.ip, r.id);
                 }
             }
         }

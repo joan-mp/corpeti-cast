@@ -71,6 +71,8 @@ pub struct CastEngine {
     session_seq: AtomicU64,
     active_session_id: AtomicU64,
     active_handle: tokio::sync::Mutex<Option<ActiveCastHandle>>,
+    /// DLNA media file casting (independent of the Miracast session).
+    pub media: crate::media::MediaService,
 }
 
 impl CastEngine {
@@ -83,6 +85,7 @@ impl CastEngine {
             session_seq: AtomicU64::new(0),
             active_session_id: AtomicU64::new(0),
             active_handle: tokio::sync::Mutex::new(None),
+            media: Default::default(),
         })
     }
 

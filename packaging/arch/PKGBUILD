@@ -19,6 +19,7 @@ depends=(
 )
 makedepends=('cargo' 'git')
 optdepends=(
+    'ffmpeg: list the tracks in a file and fix its audio/subtitles for the TV'
     'gnome-shell: Native GNOME Quick Settings Screen Cast tile and Mutter virtual monitor'
     'networkmanager: Wi-Fi Direct P2P Miracast discovery and pairing'
 )

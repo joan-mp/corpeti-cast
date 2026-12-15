@@ -1,0 +1,15 @@
+[package]
+name = "corpeti-dlna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DLNA/UPnP media casting: renderer discovery, AVTransport control and a range-capable file server"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+socket2.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true

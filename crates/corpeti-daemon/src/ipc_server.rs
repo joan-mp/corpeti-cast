@@ -200,5 +200,35 @@ async fn dispatch_request(req: DaemonRequest, engine: &Arc<CastEngine>) -> Daemo
         DaemonRequest::Diagnostics => DaemonResponse::Diagnostics {
             diag: collect_diagnostics().await,
         },
+        DaemonRequest::ListRenderers { duration_secs } => match engine.media.discover(duration_secs).await {
+            Ok(renderers) => DaemonResponse::Renderers { renderers },
+            Err(e) => DaemonResponse::Error {
+                message: format!("media player search failed: {:#}", e),
+            },
+        },
+        DaemonRequest::PlayMedia { path, renderer, subtitle, prepare, start_at, resume } => {
+            let req = crate::media::PlayRequest { path, renderer, subtitle, prepare, start_at, resume };
+            match engine.media.play(engine, req).await {
+                Ok(message) => DaemonResponse::Ok { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("{:#}", e),
+                },
+            }
+        }
+        DaemonRequest::MediaControl { action } => match engine.media.control(action).await {
+            Ok(message) => DaemonResponse::Ok { message },
+            Err(e) => DaemonResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        DaemonRequest::ProbeMedia { path } => match crate::media::probe(&path).await {
+            Ok(probe) => DaemonResponse::MediaProbe { probe },
+            Err(e) => DaemonResponse::Error {
+                message: format!("{:#}", e),
+            },
+        },
+        DaemonRequest::GetMediaStatus => DaemonResponse::MediaStatus {
+            media: engine.media.status().await,
+        },
     }
 }

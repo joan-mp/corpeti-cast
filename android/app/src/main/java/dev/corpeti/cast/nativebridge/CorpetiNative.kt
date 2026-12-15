@@ -37,6 +37,58 @@ data class DiscoveredTv(
     val source: String = "mDNS",
 )
 
+/** A DLNA/UPnP media player (TV, speaker) that can play files itself. */
+data class MediaRenderer(
+    val id: String,
+    val name: String,
+    val ip: String,
+    /** Formats it advertises (empty when it does not say). */
+    val sinkMimes: List<String>,
+    /** The renderer as Rust serialised it, handed back unchanged to play on it. */
+    val json: String,
+) {
+    private fun plays(prefix: String) = sinkMimes.isEmpty() || sinkMimes.any { it.startsWith(prefix) }
+
+    /** Whether it plays files of this MIME type's kind (video/audio/image; true when unknown). */
+    fun playsKindOf(mime: String): Boolean {
+        val kind = mime.substringBefore('/', "")
+        return kind.isEmpty() || plays("$kind/")
+    }
+
+    val playsVideo: Boolean get() = plays("video/")
+
+    /** "Plays video, music and photos" */
+    val capabilities: String
+        get() {
+            val kinds = listOfNotNull(
+                "video".takeIf { plays("video/") },
+                "music".takeIf { plays("audio/") },
+                "photos".takeIf { plays("image/") },
+            )
+            return when (kinds.size) {
+                0 -> "Media player"
+                1 -> "Plays ${kinds[0]}"
+                else -> "Plays " + kinds.dropLast(1).joinToString(", ") + " and " + kinds.last()
+            }
+        }
+}
+
+/** What a media player is doing with the file we sent it. */
+data class MediaPlayback(
+    val active: Boolean,
+    val rendererId: String?,
+    val rendererName: String?,
+    val title: String?,
+    val mime: String?,
+    /** playing, paused, stopped, transitioning, no_media_present, unknown */
+    val state: String?,
+    val positionSecs: Long?,
+    val durationSecs: Long?,
+    val volume: Int?,
+    val subtitle: String?,
+    val error: String?,
+)
+
 object CorpetiNative {
     const val EVENT_NONE = 0
     const val EVENT_IDR_REQUESTED = 1
@@ -183,5 +235,62 @@ object CorpetiNative {
             )
         }
         return out
+    }
+
+    @JvmStatic
+    external fun nativeScanRenderersJson(timeoutMs: Int): String
+
+    /** Rust takes ownership of [fd] and [subtitleFd] (detached; -1 = none) and closes them. */
+    @JvmStatic
+    external fun nativePlayMedia(
+        rendererJson: String,
+        fd: Int,
+        mime: String,
+        title: String,
+        subtitleFd: Int,
+        subtitleName: String,
+    ): Boolean
+
+    @JvmStatic
+    external fun nativeMediaControl(action: String, value: Long): Boolean
+
+    @JvmStatic
+    external fun nativeMediaStatusJson(): String
+
+    @JvmStatic
+    external fun nativeMimeForName(name: String): String
+
+    fun scanRenderers(timeoutMs: Int = 3000): List<MediaRenderer> {
+        val arr = JSONArray(nativeScanRenderersJson(timeoutMs))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val mimes = o.optJSONArray("sink_mimes")
+            MediaRenderer(
+                id = o.optString("id"),
+                name = o.optString("name"),
+                ip = o.optString("ip"),
+                sinkMimes = (0 until (mimes?.length() ?: 0)).map { mimes!!.getString(it) },
+                json = o.toString(),
+            )
+        }
+    }
+
+    fun mediaStatus(): MediaPlayback {
+        val o = JSONObject(nativeMediaStatusJson())
+        fun str(k: String) = if (o.isNull(k) || !o.has(k)) null else o.optString(k)
+        fun long(k: String) = if (o.isNull(k) || !o.has(k)) null else o.optLong(k)
+        return MediaPlayback(
+            active = o.optBoolean("active", false),
+            rendererId = str("renderer_id"),
+            rendererName = str("renderer_name"),
+            title = str("title"),
+            mime = str("mime"),
+            state = str("state"),
+            positionSecs = long("position_secs"),
+            durationSecs = long("duration_secs"),
+            volume = long("volume")?.toInt(),
+            subtitle = str("subtitle"),
+            error = str("error"),
+        )
     }
 }
