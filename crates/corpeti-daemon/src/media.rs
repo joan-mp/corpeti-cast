@@ -104,6 +104,7 @@ impl MediaService {
     }
 
     pub async fn control(&self, action: MediaAction) -> Result<String> {
+        info!("Media control: {action:?}");
         let caster = self.caster().await?;
         match action {
             MediaAction::Pause => caster.pause().await.map(|_| "Paused".to_string()),

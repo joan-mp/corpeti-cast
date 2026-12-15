@@ -35,6 +35,9 @@ pub struct MediaStatus {
     pub volume: Option<u8>,
     /// Set when the renderer stopped answering.
     pub error: Option<String>,
+    /// File name of the external subtitle sent with the media.
+    #[serde(default)]
+    pub subtitle: Option<String>,
 }
 
 #[derive(Clone)]
@@ -42,6 +45,7 @@ struct Playing {
     renderer: Renderer,
     title: String,
     mime: String,
+    subtitle: Option<String>,
 }
 
 /// One media server plus the renderer it is currently playing on.
@@ -90,6 +94,7 @@ impl MediaCaster {
             .subtitle
             .as_ref()
             .map(|s| (s.mime.clone(), s.extension().to_string(), s.title.clone()));
+        let subtitle_name = subtitle.as_ref().map(|s| s.2.clone());
         let published = self.server.publish(Arc::new(source), local_ip);
         let url = published.url;
         info!(
@@ -118,6 +123,7 @@ impl MediaCaster {
             renderer,
             title: media_title,
             mime,
+            subtitle: subtitle_name,
         });
         Ok(())
     }
@@ -170,6 +176,7 @@ impl MediaCaster {
             renderer_name: Some(p.renderer.name.clone()),
             title: Some(p.title),
             mime: Some(p.mime),
+            subtitle: p.subtitle,
             ..MediaStatus::default()
         };
         let (state, pos, vol) = tokio::join!(
