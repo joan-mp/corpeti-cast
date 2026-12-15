@@ -344,7 +344,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.media_row.add_suffix(stop_btn)
         self.media_box.append(self.media_row)
 
-        # Subtitle files next to the video (changing it restarts at the same position)
+        # Subtitle files next to the video (changing it restarts near the same spot: TVs resume at a keyframe)
         self.media_subs_row = Adw.ComboRow(title="Subtitles")
         self.media_subs_row.set_model(Gtk.StringList.new(["Off"]))
         self.media_subs_row.connect("notify::selected", self._on_media_subtitle_selected)

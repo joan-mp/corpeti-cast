@@ -131,7 +131,6 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("ass", "text/x-ssa"),
     ("ssa", "text/x-ssa"),
     ("smi", "smi/caption"),
-    ("sub", "text/x-microdvd"),
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
     ("png", "image/png"),
@@ -657,6 +656,7 @@ mod tests {
             "Film 2.srt",
             "Filmography.srt",
             "Film.txt",
+            "Film.sub",
             "Other.srt",
         ] {
             std::fs::write(dir.join(f), b"x").unwrap();
