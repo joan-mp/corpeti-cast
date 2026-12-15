@@ -9,10 +9,10 @@ pub mod renderer;
 pub mod server;
 pub mod xml;
 
-pub use renderer::{discover, MediaInfo, Position, Renderer, TransportState};
-pub use server::{local_ip_for, mime_for_path, MediaServer, MediaSource, DEFAULT_MEDIA_PORT};
+pub use renderer::{MediaInfo, Position, Renderer, TransportState, discover};
+pub use server::{DEFAULT_MEDIA_PORT, MediaServer, MediaSource, local_ip_for, mime_for_path};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -59,7 +59,10 @@ impl MediaCaster {
             }
             Err(e) => return Err(e),
         };
-        Ok(Self { server, current: Mutex::new(None) })
+        Ok(Self {
+            server,
+            current: Mutex::new(None),
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -67,7 +70,10 @@ impl MediaCaster {
     }
 
     fn playing(&self) -> Result<Playing> {
-        self.current.lock().clone().ok_or_else(|| anyhow!("nothing is playing"))
+        self.current
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow!("nothing is playing"))
     }
 
     /// Serves `source` and tells `renderer` to play it.
@@ -78,13 +84,25 @@ impl MediaCaster {
         let mime = source.mime.clone();
         let size = source.size;
         let url = self.server.publish(Arc::new(source), local_ip);
-        info!("Casting '{media_title}' ({mime}, {size} bytes) to {} via {url}", renderer.name);
-        let media = MediaInfo { url, title: media_title.clone(), mime: mime.clone(), size: Some(size) };
+        info!(
+            "Casting '{media_title}' ({mime}, {size} bytes) to {} via {url}",
+            renderer.name
+        );
+        let media = MediaInfo {
+            url,
+            title: media_title.clone(),
+            mime: mime.clone(),
+            size: Some(size),
+        };
         if let Err(e) = renderer.load_and_play(&media).await {
             self.server.clear();
             return Err(e);
         }
-        *self.current.lock() = Some(Playing { renderer, title: media_title, mime });
+        *self.current.lock() = Some(Playing {
+            renderer,
+            title: media_title,
+            mime,
+        });
         Ok(())
     }
 
@@ -96,8 +114,20 @@ impl MediaCaster {
         self.playing()?.renderer.play().await
     }
 
+    /// Seeks; renderers that refuse to seek while paused (LG webOS) are resumed for
+    /// the seek and paused again.
     pub async fn seek(&self, secs: u64) -> Result<()> {
-        self.playing()?.renderer.seek(secs).await
+        let r = self.playing()?.renderer;
+        if r.transport_state().await.ok() != Some(TransportState::Paused) {
+            return r.seek(secs).await;
+        }
+        if r.seek(secs).await.is_ok() {
+            return Ok(());
+        }
+        r.play().await?;
+        let res = r.seek(secs).await;
+        r.pause().await?;
+        res
     }
 
     pub async fn set_volume(&self, volume: u8) -> Result<()> {
@@ -115,7 +145,9 @@ impl MediaCaster {
     }
 
     pub async fn status(&self) -> MediaStatus {
-        let Some(p) = self.current.lock().clone() else { return MediaStatus::default() };
+        let Some(p) = self.current.lock().clone() else {
+            return MediaStatus::default();
+        };
         let mut st = MediaStatus {
             active: true,
             renderer_id: Some(p.renderer.id.clone()),
@@ -124,7 +156,11 @@ impl MediaCaster {
             mime: Some(p.mime),
             ..MediaStatus::default()
         };
-        let (state, pos, vol) = tokio::join!(p.renderer.transport_state(), p.renderer.position(), p.renderer.volume());
+        let (state, pos, vol) = tokio::join!(
+            p.renderer.transport_state(),
+            p.renderer.position(),
+            p.renderer.volume()
+        );
         match state {
             Ok(s) => st.state = Some(s),
             Err(e) => st.error = Some(format!("{e:#}")),

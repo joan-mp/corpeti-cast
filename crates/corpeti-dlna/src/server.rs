@@ -6,7 +6,7 @@
 //! connections at once.
 
 use crate::renderer::DLNA_FEATURES;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fs::File;
@@ -34,8 +34,16 @@ pub struct MediaSource {
 impl MediaSource {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Video".into());
-        let mime = mime_for_path(path).with_context(|| format!("{} is not a known video, audio or image type", path.display()))?;
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Video".into());
+        let mime = mime_for_path(path).with_context(|| {
+            format!(
+                "{} is not a known video, audio or image type",
+                path.display()
+            )
+        })?;
         Self::from_file(file, mime.to_string(), title)
     }
 
@@ -45,7 +53,12 @@ impl MediaSource {
         if !meta.is_file() {
             bail!("not a regular file (streams and pipes cannot be seeked)");
         }
-        Ok(Self { file, size: meta.len(), mime, title })
+        Ok(Self {
+            file,
+            size: meta.len(),
+            mime,
+            title,
+        })
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -60,7 +73,10 @@ impl MediaSource {
     }
 
     fn extension(&self) -> &'static str {
-        EXTENSIONS.iter().find(|(_, m)| *m == self.mime).map_or("bin", |(e, _)| e)
+        EXTENSIONS
+            .iter()
+            .find(|(_, m)| *m == self.mime)
+            .map_or("bin", |(e, _)| e)
     }
 }
 
@@ -99,9 +115,14 @@ pub fn mime_for_path(path: &Path) -> Option<&'static str> {
 
 /// Local address on the route to `peer`: the one the renderer can reach us at.
 pub fn local_ip_for(peer: IpAddr) -> Result<IpAddr> {
-    let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0".parse()? } else { "[::]:0".parse()? };
+    let bind: SocketAddr = if peer.is_ipv4() {
+        "0.0.0.0:0".parse()?
+    } else {
+        "[::]:0".parse()?
+    };
     let sock = std::net::UdpSocket::bind(bind)?;
-    sock.connect(SocketAddr::new(peer, 1900)).with_context(|| format!("no route to {peer}"))?;
+    sock.connect(SocketAddr::new(peer, 1900))
+        .with_context(|| format!("no route to {peer}"))?;
     Ok(sock.local_addr()?.ip())
 }
 
@@ -129,7 +150,11 @@ impl MediaServer {
         let entries: Entries = Arc::default();
         let task = tokio::spawn(accept_loop(listener, entries.clone()));
         info!("Media server listening on TCP port {port}");
-        Ok(Self { port, entries, task })
+        Ok(Self {
+            port,
+            entries,
+            task,
+        })
     }
 
     pub fn port(&self) -> u16 {
@@ -183,16 +208,22 @@ pub enum ByteRange {
 /// Parses a single-range `Range` header (`bytes=a-b`, `bytes=a-`, `bytes=-n`).
 /// Anything else, including multiple ranges, gets the whole file.
 pub fn parse_range(header: Option<&str>, size: u64) -> ByteRange {
-    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else { return ByteRange::Full };
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return ByteRange::Full;
+    };
     if spec.contains(',') {
         return ByteRange::Full;
     }
-    let Some((a, b)) = spec.split_once('-') else { return ByteRange::Full };
+    let Some((a, b)) = spec.split_once('-') else {
+        return ByteRange::Full;
+    };
     let (a, b) = (a.trim(), b.trim());
     let range = match (a.parse::<u64>(), b.parse::<u64>()) {
         (Ok(start), Ok(end)) if start <= end => Some((start, end.min(size.saturating_sub(1)))),
         (Ok(start), Err(_)) if b.is_empty() => Some((start, size.saturating_sub(1))),
-        (Err(_), Ok(n)) if a.is_empty() && n > 0 => Some((size.saturating_sub(n), size.saturating_sub(1))),
+        (Err(_), Ok(n)) if a.is_empty() && n > 0 => {
+            Some((size.saturating_sub(n), size.saturating_sub(1)))
+        }
         _ => return ByteRange::Full,
     };
     match range {
@@ -248,9 +279,16 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
             .and_then(|name| entries.lock().get(name).cloned());
         let is_head = method.eq_ignore_ascii_case("HEAD");
         let Some(source) = source.filter(|_| is_head || method.eq_ignore_ascii_case("GET")) else {
-            let status = if source_exists(target, entries) { "405 Method Not Allowed" } else { "404 Not Found" };
+            let status = if source_exists(target, entries) {
+                "405 Method Not Allowed"
+            } else {
+                "404 Not Found"
+            };
             stream
-                .write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
                 .await?;
             return Ok(());
         };
@@ -258,9 +296,16 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
         let size = source.size;
         let (status, start, len, content_range) = match parse_range(range.as_deref(), size) {
             ByteRange::Full => ("200 OK", 0, size, None),
-            ByteRange::Partial(s, e) => ("206 Partial Content", s, e - s + 1, Some(format!("bytes {s}-{e}/{size}"))),
+            ByteRange::Partial(s, e) => (
+                "206 Partial Content",
+                s,
+                e - s + 1,
+                Some(format!("bytes {s}-{e}/{size}")),
+            ),
             ByteRange::Unsatisfiable => {
-                let resp = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n");
+                let resp = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n"
+                );
                 stream.write_all(resp.as_bytes()).await?;
                 if close {
                     break;
@@ -278,7 +323,11 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
         if let Some(cr) = content_range {
             head.push_str(&format!("Content-Range: {cr}\r\n"));
         }
-        head.push_str(if close { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" });
+        head.push_str(if close {
+            "Connection: close\r\n\r\n"
+        } else {
+            "Connection: keep-alive\r\n\r\n"
+        });
         stream.write_all(head.as_bytes()).await?;
         if !is_head {
             send_body(&mut stream, &source, start, len).await?;
@@ -291,10 +340,17 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
 }
 
 fn source_exists(target: &str, entries: &Entries) -> bool {
-    target.strip_prefix("/m/").is_some_and(|name| entries.lock().contains_key(name))
+    target
+        .strip_prefix("/m/")
+        .is_some_and(|name| entries.lock().contains_key(name))
 }
 
-async fn send_body(stream: &mut TcpStream, source: &Arc<MediaSource>, start: u64, len: u64) -> Result<()> {
+async fn send_body(
+    stream: &mut TcpStream,
+    source: &Arc<MediaSource>,
+    start: u64,
+    len: u64,
+) -> Result<()> {
     let mut offset = start;
     let end = start + len;
     while offset < end {
@@ -324,12 +380,30 @@ mod tests {
     #[test]
     fn ranges() {
         assert_eq!(parse_range(None, 100), ByteRange::Full);
-        assert_eq!(parse_range(Some("bytes=0-"), 100), ByteRange::Partial(0, 99));
-        assert_eq!(parse_range(Some("bytes=10-19"), 100), ByteRange::Partial(10, 19));
-        assert_eq!(parse_range(Some("bytes=90-500"), 100), ByteRange::Partial(90, 99));
-        assert_eq!(parse_range(Some("bytes=-10"), 100), ByteRange::Partial(90, 99));
-        assert_eq!(parse_range(Some("bytes=-500"), 100), ByteRange::Partial(0, 99));
-        assert_eq!(parse_range(Some("bytes=100-"), 100), ByteRange::Unsatisfiable);
+        assert_eq!(
+            parse_range(Some("bytes=0-"), 100),
+            ByteRange::Partial(0, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=10-19"), 100),
+            ByteRange::Partial(10, 19)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=90-500"), 100),
+            ByteRange::Partial(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-10"), 100),
+            ByteRange::Partial(90, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-500"), 100),
+            ByteRange::Partial(0, 99)
+        );
+        assert_eq!(
+            parse_range(Some("bytes=100-"), 100),
+            ByteRange::Unsatisfiable
+        );
         assert_eq!(parse_range(Some("bytes=0-1,5-6"), 100), ByteRange::Full);
         assert_eq!(parse_range(Some("bytes=5-2"), 100), ByteRange::Full);
         assert_eq!(parse_range(Some("items=0-1"), 100), ByteRange::Full);
@@ -337,7 +411,10 @@ mod tests {
 
     #[test]
     fn mime_types() {
-        assert_eq!(mime_for_path(Path::new("/x/Movie.MKV")), Some("video/x-matroska"));
+        assert_eq!(
+            mime_for_path(Path::new("/x/Movie.MKV")),
+            Some("video/x-matroska")
+        );
         assert_eq!(mime_for_path(Path::new("a.mp4")), Some("video/mp4"));
         assert_eq!(mime_for_path(Path::new("notes.txt")), None);
     }
@@ -348,38 +425,83 @@ mod tests {
         let mut out = Vec::new();
         s.read_to_end(&mut out).await.unwrap();
         let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        (String::from_utf8_lossy(&out[..end]).into_owned(), out[end + 4..].to_vec())
+        (
+            String::from_utf8_lossy(&out[..end]).into_owned(),
+            out[end + 4..].to_vec(),
+        )
     }
 
     #[tokio::test]
     async fn serves_only_published_files_with_ranges() {
-        let dir = std::env::temp_dir().join(format!("corpeti-dlna-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("corpeti-dlna-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mp4");
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        std::fs::File::create(&path).unwrap().write_all(&data).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
 
         let server = MediaServer::bind(0).await.unwrap();
-        let url = server.publish(Arc::new(MediaSource::open(&path).unwrap()), "127.0.0.1".parse().unwrap());
-        let path_part = url.split_once(&format!(":{}", server.port())).unwrap().1.to_string();
+        let url = server.publish(
+            Arc::new(MediaSource::open(&path).unwrap()),
+            "127.0.0.1".parse().unwrap(),
+        );
+        let path_part = url
+            .split_once(&format!(":{}", server.port()))
+            .unwrap()
+            .1
+            .to_string();
         assert!(path_part.starts_with("/m/") && path_part.ends_with(".mp4"));
 
-        let (h, body) = raw(server.port(), &format!("HEAD {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n")).await;
+        let (h, body) = raw(
+            server.port(),
+            &format!("HEAD {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
         assert!(h.starts_with("HTTP/1.1 200"), "{h}");
-        assert!(h.contains("Content-Length: 300000") && h.contains("Accept-Ranges: bytes") && h.contains("video/mp4"));
-        assert!(h.contains("transferMode.dlna.org: Streaming") && h.contains("contentFeatures.dlna.org: DLNA.ORG_OP=01"));
+        assert!(
+            h.contains("Content-Length: 300000")
+                && h.contains("Accept-Ranges: bytes")
+                && h.contains("video/mp4")
+        );
+        assert!(
+            h.contains("transferMode.dlna.org: Streaming")
+                && h.contains("contentFeatures.dlna.org: DLNA.ORG_OP=01")
+        );
         assert!(body.is_empty());
 
-        let (h, body) = raw(server.port(), &format!("GET {path_part} HTTP/1.1\r\nRange: bytes=1000-\r\nConnection: close\r\n\r\n")).await;
-        assert!(h.starts_with("HTTP/1.1 206") && h.contains("Content-Range: bytes 1000-299999/300000"), "{h}");
+        let (h, body) = raw(
+            server.port(),
+            &format!("GET {path_part} HTTP/1.1\r\nRange: bytes=1000-\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            h.starts_with("HTTP/1.1 206") && h.contains("Content-Range: bytes 1000-299999/300000"),
+            "{h}"
+        );
         assert_eq!(body, &data[1000..]);
 
-        let (h, body) = raw(server.port(), &format!("GET {path_part} HTTP/1.1\r\nRange: bytes=-5\r\nConnection: close\r\n\r\n")).await;
+        let (h, body) = raw(
+            server.port(),
+            &format!("GET {path_part} HTTP/1.1\r\nRange: bytes=-5\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
         assert!(h.contains("Content-Length: 5"));
         assert_eq!(body, &data[data.len() - 5..]);
 
-        let (h, _) = raw(server.port(), &format!("GET {path_part} HTTP/1.1\r\nRange: bytes=400000-\r\nConnection: close\r\n\r\n")).await;
-        assert!(h.starts_with("HTTP/1.1 416") && h.contains("bytes */300000"), "{h}");
+        let (h, _) = raw(
+            server.port(),
+            &format!(
+                "GET {path_part} HTTP/1.1\r\nRange: bytes=400000-\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            h.starts_with("HTTP/1.1 416") && h.contains("bytes */300000"),
+            "{h}"
+        );
 
         // Keep-alive: two requests on one connection.
         let (h, body) = raw(
@@ -389,21 +511,39 @@ mod tests {
         .await;
         assert!(h.starts_with("HTTP/1.1 200"));
         let rest = String::from_utf8_lossy(&body);
-        assert!(rest.starts_with("HTTP/1.1 206") && rest.contains("Content-Range: bytes 0-9/300000"), "{rest}");
+        assert!(
+            rest.starts_with("HTTP/1.1 206") && rest.contains("Content-Range: bytes 0-9/300000"),
+            "{rest}"
+        );
 
         // Nothing but published tokens is reachable.
-        for bad in ["/m/clip.mp4", "/../../etc/passwd", &format!("/{}", path.display())] {
-            let (h, _) = raw(server.port(), &format!("GET {bad} HTTP/1.1\r\nConnection: close\r\n\r\n")).await;
+        for bad in [
+            "/m/clip.mp4",
+            "/../../etc/passwd",
+            &format!("/{}", path.display()),
+        ] {
+            let (h, _) = raw(
+                server.port(),
+                &format!("GET {bad} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
             assert!(h.starts_with("HTTP/1.1 404"), "{bad}: {h}");
         }
         server.clear();
-        let (h, _) = raw(server.port(), &format!("GET {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n")).await;
+        let (h, _) = raw(
+            server.port(),
+            &format!("GET {path_part} HTTP/1.1\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
         assert!(h.starts_with("HTTP/1.1 404"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn local_ip_on_loopback() {
-        assert_eq!(local_ip_for("127.0.0.1".parse().unwrap()).unwrap(), "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            local_ip_for("127.0.0.1".parse().unwrap()).unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
     }
 }

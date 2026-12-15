@@ -75,7 +75,11 @@ fn find_element(xml: &str, local: &str, from: usize) -> Option<(usize, usize, us
             .map(|e| name_start + e)?;
         let name = &xml[name_start..name_end];
         let local_name = name.rsplit(':').next().unwrap_or(name);
-        if local_name == local && !name.starts_with('/') && !name.starts_with('?') && !name.starts_with('!') {
+        if local_name == local
+            && !name.starts_with('/')
+            && !name.starts_with('?')
+            && !name.starts_with('!')
+        {
             let open_end = xml[name_end..].find('>').map(|e| name_end + e)?;
             if bytes[open_end - 1] == b'/' {
                 return Some((open_end + 1, open_end + 1, open_end + 1));

@@ -1,4 +1,5 @@
 use crate::{AudioRoutingMode, CastDevice, CastSessionConfig, DisplayMode, SessionState, TelemetrySnapshot};
+use corpeti_dlna::{MediaStatus, Renderer};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -41,6 +42,27 @@ pub enum DaemonRequest {
     SetFreezeFrame { enabled: bool },
     ListMonitors,
     Diagnostics,
+    /// Searches the LAN for DLNA media renderers (TVs, speakers) for `duration_secs`.
+    ListRenderers { duration_secs: u64 },
+    /// Plays a local media file on a renderer; the TV fetches it from the daemon.
+    /// `renderer` is a renderer id, IP or part of its name (None = the only one found).
+    PlayMedia {
+        path: String,
+        renderer: Option<String>,
+    },
+    MediaControl { action: MediaAction },
+    GetMediaStatus,
+}
+
+/// Control of the media playing on a renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MediaAction {
+    Pause,
+    Resume,
+    Stop,
+    Seek { secs: u64 },
+    Volume { level: u8 },
 }
 
 /// Physical or virtual monitor info returned by `ListMonitors`.
@@ -77,6 +99,9 @@ pub struct SystemDiagnostics {
     pub libgstreamer_loaded: bool,
     #[serde(default)]
     pub firewall_rtsp_status: String,
+    /// Inbound reachability of the DLNA media file server port.
+    #[serde(default)]
+    pub firewall_media_status: String,
 }
 
 /// Response returned by `corpeti-castd`.
@@ -103,6 +128,12 @@ pub enum DaemonResponse {
     },
     Diagnostics {
         diag: SystemDiagnostics,
+    },
+    Renderers {
+        renderers: Vec<Renderer>,
+    },
+    MediaStatus {
+        media: MediaStatus,
     },
     Error {
         message: String,

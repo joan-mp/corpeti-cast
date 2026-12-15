@@ -1,6 +1,7 @@
 pub mod client;
 pub mod engine;
 pub mod ipc_server;
+pub mod media;
 
 pub use client::DaemonClient;
 pub use engine::{ActiveCastHandle, CastEngine};

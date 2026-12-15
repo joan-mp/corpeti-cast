@@ -2,7 +2,7 @@
 
 use crate::http::{self, Url};
 use crate::xml;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashSet;
@@ -56,7 +56,9 @@ impl TransportState {
 /// Searches the LAN for MediaRenderers for `duration`.
 pub async fn discover(duration: Duration) -> Result<Vec<Renderer>> {
     let duration = duration.clamp(Duration::from_millis(500), Duration::from_secs(10));
-    let locations = tokio::task::spawn_blocking(move || ssdp_search(duration)).await.context("SSDP task panicked")??;
+    let locations = tokio::task::spawn_blocking(move || ssdp_search(duration))
+        .await
+        .context("SSDP task panicked")??;
     let mut out: Vec<Renderer> = Vec::new();
     let fetches = locations.into_iter().map(|loc| async move {
         let r = describe(&loc).await;
@@ -74,7 +76,9 @@ pub async fn discover(duration: Duration) -> Result<Vec<Renderer>> {
     Ok(out)
 }
 
-async fn futures_join_all<F: std::future::Future + Send + 'static>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output>
+async fn futures_join_all<F: std::future::Future + Send + 'static>(
+    futs: impl IntoIterator<Item = F>,
+) -> Vec<F::Output>
 where
     F::Output: Send + 'static,
 {
@@ -125,11 +129,15 @@ pub fn parse_ssdp_location(pkt: &[u8]) -> Option<String> {
     let mut location = None;
     let mut is_renderer = false;
     for line in text.split("\r\n") {
-        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
         let (k, v) = (k.trim(), v.trim());
         if k.eq_ignore_ascii_case("location") {
             location = Some(v.to_string());
-        } else if (k.eq_ignore_ascii_case("st") || k.eq_ignore_ascii_case("nt")) && v.starts_with("urn:schemas-upnp-org:device:MediaRenderer:") {
+        } else if (k.eq_ignore_ascii_case("st") || k.eq_ignore_ascii_case("nt"))
+            && v.starts_with("urn:schemas-upnp-org:device:MediaRenderer:")
+        {
             is_renderer = true;
         }
     }
@@ -146,22 +154,36 @@ pub async fn describe(location: &str) -> Result<Option<Renderer>> {
 }
 
 pub fn parse_description(location: &str, body: &str) -> Result<Option<Renderer>> {
-    let base = Url::parse(&xml::text(body, "URLBase").filter(|b| b.starts_with("http://")).unwrap_or_else(|| location.to_string()))?;
+    let base = Url::parse(
+        &xml::text(body, "URLBase")
+            .filter(|b| b.starts_with("http://"))
+            .unwrap_or_else(|| location.to_string()),
+    )?;
     let loc = Url::parse(location)?;
-    let ip: IpAddr = loc.host.parse().with_context(|| format!("renderer host {} is not an IP", loc.host))?;
+    let ip: IpAddr = loc
+        .host
+        .parse()
+        .with_context(|| format!("renderer host {} is not an IP", loc.host))?;
     let mut av = None;
     let mut rc = None;
     for svc in xml::blocks(body, "service") {
-        let (Some(st), Some(ctl)) = (xml::text(svc, "serviceType"), xml::text(svc, "controlURL")) else { continue };
+        let (Some(st), Some(ctl)) = (xml::text(svc, "serviceType"), xml::text(svc, "controlURL"))
+        else {
+            continue;
+        };
         if av.is_none() && st.starts_with(AV_TRANSPORT) {
             av = Some((st, base.join(&ctl)));
         } else if rc.is_none() && st.starts_with(RENDERING_CONTROL) {
             rc = Some((st, base.join(&ctl)));
         }
     }
-    let Some((av_type, av_url)) = av else { return Ok(None) };
+    let Some((av_type, av_url)) = av else {
+        return Ok(None);
+    };
     let udn = xml::text(body, "UDN").unwrap_or_else(|| location.to_string());
-    let name = xml::text(body, "friendlyName").filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Media renderer ({ip})"));
+    let name = xml::text(body, "friendlyName")
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Media renderer ({ip})"));
     Ok(Some(Renderer {
         id: format!("dlna:{}", udn.trim_start_matches("uuid:")),
         name,
@@ -184,7 +206,8 @@ pub struct MediaInfo {
 }
 
 /// DLNA flags: streaming transfer, byte seek (OP=01), DLNA 1.5.
-pub const DLNA_FEATURES: &str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+pub const DLNA_FEATURES: &str =
+    "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
 /// DIDL-Lite item describing `media` (unescaped; [`soap_call`] escapes it again as an argument).
 pub fn didl_lite(media: &MediaInfo) -> String {
@@ -193,7 +216,10 @@ pub fn didl_lite(media: &MediaInfo) -> String {
         Some("image") => "object.item.imageItem.photo",
         _ => "object.item.videoItem",
     };
-    let size = media.size.map(|s| format!(" size=\"{s}\"")).unwrap_or_default();
+    let size = media
+        .size
+        .map(|s| format!(" size=\"{s}\""))
+        .unwrap_or_default();
     format!(
         concat!(
             r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" "#,
@@ -227,13 +253,21 @@ pub fn soap_envelope(service_type: &str, action: &str, args: &[(&str, &str)]) ->
     )
 }
 
-async fn soap_call(url: &str, service_type: &str, action: &str, args: &[(&str, &str)]) -> Result<String> {
+async fn soap_call(
+    url: &str,
+    service_type: &str,
+    action: &str,
+    args: &[(&str, &str)],
+) -> Result<String> {
     let envelope = soap_envelope(service_type, action, args);
     let soap_action = format!("\"{service_type}#{action}\"");
     let resp = http::request(
         "POST",
         url,
-        &[("Content-Type", "text/xml; charset=\"utf-8\""), ("SOAPACTION", &soap_action)],
+        &[
+            ("Content-Type", "text/xml; charset=\"utf-8\""),
+            ("SOAPACTION", &soap_action),
+        ],
         envelope.as_bytes(),
     )
     .await
@@ -241,7 +275,10 @@ async fn soap_call(url: &str, service_type: &str, action: &str, args: &[(&str, &
     if resp.status != 200 {
         let code = xml::text(&resp.body, "errorCode").unwrap_or_default();
         let desc = xml::text(&resp.body, "errorDescription").unwrap_or_default();
-        bail!("TV rejected {action} (HTTP {}, UPnP error {code} {desc})", resp.status);
+        bail!(
+            "TV rejected {action} (HTTP {}, UPnP error {code} {desc})",
+            resp.status
+        );
     }
     Ok(resp.body)
 }
@@ -272,11 +309,18 @@ impl Renderer {
     async fn av(&self, action: &str, args: &[(&str, &str)]) -> Result<String> {
         let mut all = vec![("InstanceID", "0")];
         all.extend_from_slice(args);
-        soap_call(&self.av_transport_url, &self.av_transport_type, action, &all).await
+        soap_call(
+            &self.av_transport_url,
+            &self.av_transport_type,
+            action,
+            &all,
+        )
+        .await
     }
 
     async fn rc(&self, action: &str, args: &[(&str, &str)]) -> Result<String> {
-        let (Some(url), Some(st)) = (&self.rendering_control_url, &self.rendering_control_type) else {
+        let (Some(url), Some(st)) = (&self.rendering_control_url, &self.rendering_control_type)
+        else {
             bail!("{} has no volume control", self.name);
         };
         let mut all = vec![("InstanceID", "0"), ("Channel", "Master")];
@@ -289,7 +333,11 @@ impl Renderer {
         // A renderer still playing something else may refuse a new URI.
         let _ = self.av("Stop", &[]).await;
         let meta = didl_lite(media);
-        self.av("SetAVTransportURI", &[("CurrentURI", &media.url), ("CurrentURIMetaData", &meta)]).await?;
+        self.av(
+            "SetAVTransportURI",
+            &[("CurrentURI", &media.url), ("CurrentURIMetaData", &meta)],
+        )
+        .await?;
         self.play().await
     }
 
@@ -306,19 +354,28 @@ impl Renderer {
     }
 
     pub async fn seek(&self, secs: u64) -> Result<()> {
-        self.av("Seek", &[("Unit", "REL_TIME"), ("Target", &format_time(secs))]).await.map(drop)
+        self.av(
+            "Seek",
+            &[("Unit", "REL_TIME"), ("Target", &format_time(secs))],
+        )
+        .await
+        .map(drop)
     }
 
     pub async fn transport_state(&self) -> Result<TransportState> {
         let body = self.av("GetTransportInfo", &[]).await?;
-        Ok(xml::text(&body, "CurrentTransportState").map_or(TransportState::Unknown, |s| TransportState::parse(&s)))
+        Ok(xml::text(&body, "CurrentTransportState")
+            .map_or(TransportState::Unknown, |s| TransportState::parse(&s)))
     }
 
     pub async fn position(&self) -> Result<Position> {
         let body = self.av("GetPositionInfo", &[]).await?;
         Ok(Position {
             position_secs: xml::text(&body, "RelTime").as_deref().and_then(parse_time),
-            duration_secs: xml::text(&body, "TrackDuration").as_deref().and_then(parse_time).filter(|&d| d > 0),
+            duration_secs: xml::text(&body, "TrackDuration")
+                .as_deref()
+                .and_then(parse_time)
+                .filter(|&d| d > 0),
         })
     }
 
@@ -331,7 +388,12 @@ impl Renderer {
     }
 
     pub async fn set_volume(&self, volume: u8) -> Result<()> {
-        self.rc("SetVolume", &[("DesiredVolume", &volume.min(100).to_string())]).await.map(drop)
+        self.rc(
+            "SetVolume",
+            &[("DesiredVolume", &volume.min(100).to_string())],
+        )
+        .await
+        .map(drop)
     }
 }
 
@@ -352,21 +414,39 @@ mod tests {
 
     #[test]
     fn parses_a_renderer_description() {
-        let r = parse_description("http://192.168.0.210:1527/desc/MediaRenderer.xml", LG_DESC).unwrap().unwrap();
+        let r = parse_description("http://192.168.0.210:1527/desc/MediaRenderer.xml", LG_DESC)
+            .unwrap()
+            .unwrap();
         assert_eq!(r.id, "dlna:3745bd51-9bcf-f735-fc5c-ad805dd75449");
         assert_eq!(r.name, "[LG] webOS TV OLED65GX6LA");
         assert_eq!(r.ip, "192.168.0.210".parse::<IpAddr>().unwrap());
-        assert_eq!(r.av_transport_type, "urn:schemas-upnp-org:service:AVTransport:1");
-        assert_eq!(r.av_transport_url, "http://192.168.0.210:1527/desc/AVTransport/control.xml");
-        assert_eq!(r.rendering_control_url.as_deref(), Some("http://192.168.0.210:1527/RenderingControl/3745bd51/control.xml"));
+        assert_eq!(
+            r.av_transport_type,
+            "urn:schemas-upnp-org:service:AVTransport:1"
+        );
+        assert_eq!(
+            r.av_transport_url,
+            "http://192.168.0.210:1527/desc/AVTransport/control.xml"
+        );
+        assert_eq!(
+            r.rendering_control_url.as_deref(),
+            Some("http://192.168.0.210:1527/RenderingControl/3745bd51/control.xml")
+        );
         let no_av = LG_DESC.replace("AVTransport:1", "Other:1");
-        assert!(parse_description("http://192.168.0.210:1527/d.xml", &no_av).unwrap().is_none());
+        assert!(
+            parse_description("http://192.168.0.210:1527/d.xml", &no_av)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn ssdp_location_only_for_renderers() {
         let pkt = b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLocation: http://192.168.0.210:1527/\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
-        assert_eq!(parse_ssdp_location(pkt).as_deref(), Some("http://192.168.0.210:1527/"));
+        assert_eq!(
+            parse_ssdp_location(pkt).as_deref(),
+            Some("http://192.168.0.210:1527/")
+        );
         let other = b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.0.210:1000/\r\nST: upnp:rootdevice\r\n\r\n";
         assert_eq!(parse_ssdp_location(other), None);
     }
@@ -382,10 +462,20 @@ mod tests {
         let didl = didl_lite(&media);
         assert!(didl.contains("<dc:title>Tom &amp; Jerry &lt;S01&gt;</dc:title>"));
         assert!(didl.contains(r#"protocolInfo="http-get:*:video/x-matroska:DLNA.ORG_OP=01;"#));
-        assert!(didl.contains(r#"size="1234">http://192.168.0.5:7280/m/abc.mkv?x=1&amp;y=2</res>"#));
+        assert!(
+            didl.contains(r#"size="1234">http://192.168.0.5:7280/m/abc.mkv?x=1&amp;y=2</res>"#)
+        );
         assert!(didl.contains("object.item.videoItem"));
-        let env = soap_envelope("urn:schemas-upnp-org:service:AVTransport:1", "SetAVTransportURI", &[("CurrentURIMetaData", &didl)]);
-        assert!(env.contains("&lt;dc:title&gt;Tom &amp;amp; Jerry &amp;lt;S01&amp;gt;&lt;/dc:title&gt;"));
+        let env = soap_envelope(
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetAVTransportURI",
+            &[("CurrentURIMetaData", &didl)],
+        );
+        assert!(
+            env.contains(
+                "&lt;dc:title&gt;Tom &amp;amp; Jerry &amp;lt;S01&amp;gt;&lt;/dc:title&gt;"
+            )
+        );
         // The renderer unescapes the argument once and gets the DIDL document back.
         assert_eq!(xml::text(&env, "CurrentURIMetaData").unwrap(), didl);
     }
