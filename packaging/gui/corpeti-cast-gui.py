@@ -143,6 +143,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.active_config: dict | None = None
         self.last_synced_daemon_mode: str | None = None
         self.daemon_error: str | None = None
+        self._dismissed_daemon_error: str | None = None
         self.scanning = False
         self._poll_busy = False
         self._syncing_widgets = False
@@ -240,7 +241,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         dismiss_btn = Gtk.Button(icon_name="window-close-symbolic")
         dismiss_btn.add_css_class("flat")
         dismiss_btn.set_valign(Gtk.Align.CENTER)
-        dismiss_btn.connect("clicked", lambda _b: self._clear_error())
+        dismiss_btn.connect("clicked", lambda _b: self._dismiss_error())
         self.error_row.add_suffix(dismiss_btn)
         self.error_box.append(self.error_row)
         self.error_box.set_visible(False)
@@ -466,7 +467,8 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         kinds = self._renderer_kinds(r)
         names = [n for k, n in (("video", "video"), ("audio", "music"), ("image", "photos")) if k in kinds]
         what = ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1] if names else "media"
-        return f"{r.get('name', 'It')} plays {what}"
+        proto = "Chromecast" if r.get("protocol") == "chromecast" else "DLNA"
+        return f"{r.get('name', 'It')} ({proto}) plays {what}"
 
     def _selected_renderer(self) -> dict | None:
         return next((r for r in self.renderers if r.get("id") == self.selected_renderer_id), None)
@@ -1037,7 +1039,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.bitrate_row.add_suffix(self.bitrate_scale)
         video_group.add(self.bitrate_row)
 
-        self.ip_entry_row = Adw.EntryRow(title="Direct IP (e.g. 192.168.1.50:7250)")
+        self.ip_entry_row = Adw.EntryRow(title="Direct IP (e.g. 192.168.1.50:7250 or :8009)")
         ip_connect_btn = Gtk.Button(label="Connect")
         ip_connect_btn.add_css_class("suggested-action")
         ip_connect_btn.set_valign(Gtk.Align.CENTER)
@@ -1215,11 +1217,11 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             row.set_activatable(False)
             if self.scanning or self.state.get("state") == "discovering":
                 row.set_title("Searching for displays...")
-                row.set_subtitle("Scanning local network (MS-MICE) and Wi-Fi Direct")
+                row.set_subtitle("Scanning local network (Miracast, Chromecast) and Wi-Fi Direct")
                 row.add_prefix(Adw.Spinner())
             else:
                 row.set_title("No Displays Found")
-                row.set_subtitle("Make sure Screen Share or Miracast is enabled on your TV.")
+                row.set_subtitle("Make sure Screen Share, Miracast, or Chromecast is on the same network.")
                 row.add_prefix(Gtk.Image.new_from_icon_name("video-display-symbolic"))
             self.devices_list.append(row)
             return
@@ -1234,7 +1236,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
                 sig_pct = dev.get("signal_strength")
                 sub = f"Miracast · Wi-Fi Direct · {sig_pct}%" if sig_pct is not None else "Miracast · Wi-Fi Direct"
             elif proto == "chromecast":
-                sub = "Chromecast (Discovery Only)"
+                sub = "Chromecast · Local Network"
             else:
                 sub = proto.replace("_", " ").title()
 
@@ -1272,7 +1274,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
     def _is_connectable(dev: dict | None) -> bool:
         if not dev:
             return False
-        return dev.get("protocol") in ("miracast_mice", "miracast_p2p", "direct_wfd")
+        return dev.get("protocol") in ("miracast_mice", "miracast_p2p", "direct_wfd", "chromecast")
 
     def _refresh_state_ui(self) -> None:
         st = self.state.get("state", "idle")
@@ -1292,6 +1294,9 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             self.freeze_row.set_active(bool(self.telemetry.get("freeze_frame", False)))
             self.blank_row.set_active(bool(self.telemetry.get("blank_screen", False)))
             self._syncing_widgets = False
+
+        if st != "error":
+            self._dismissed_daemon_error = None
 
         if st == "streaming":
             dev_name = self.state.get("device_name", "Display")
@@ -1340,7 +1345,9 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             self.session_box.set_visible(True)
         elif st == "error":
             self.session_box.set_visible(False)
-            self._show_error(self.state.get("message", "Unknown error"))
+            msg = self.state.get("message", "Unknown error")
+            if msg != self._dismissed_daemon_error:
+                self._show_error(msg)
         else:
             self.session_box.set_visible(False)
 
@@ -1364,6 +1371,15 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
     def _clear_error(self) -> None:
         self.daemon_error = None
         self.error_box.set_visible(False)
+
+    def _dismiss_error(self) -> None:
+        if self.state.get("state") == "error":
+            self._dismissed_daemon_error = self.state.get("message") or self.daemon_error
+            threading.Thread(
+                target=lambda: self.daemon.request({"cmd": "disconnect"}, timeout=5.0),
+                daemon=True,
+            ).start()
+        self._clear_error()
 
     # ── User Actions ────────────────────────────────────────────────────────
 
@@ -1518,10 +1534,11 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         except ValueError:
             self._show_error(f"Invalid IP address: {host}")
             return
+        is_cc = port == 8009
         dev = {
-            "id": f"direct:{ip}:{port}",
-            "name": f"TV ({ip})",
-            "protocol": "direct_wfd",
+            "id": f"chromecast:{ip}:{port}" if is_cc else f"direct:{ip}:{port}",
+            "name": f"Chromecast ({ip})" if is_cc else f"TV ({ip})",
+            "protocol": "chromecast" if is_cc else "direct_wfd",
             "ip": ip,
             "port": port,
             "mac_address": None,
