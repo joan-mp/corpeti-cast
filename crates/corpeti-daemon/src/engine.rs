@@ -762,6 +762,10 @@ async fn run_cast_session(
     let await_idr_flag = Arc::new(AtomicBool::new(true)); // Always start on a clean IDR with SPS+PPS!
     let first_frame_sent = Arc::new(AtomicBool::new(false));
     let pump_exited = Arc::new(AtomicBool::new(false));
+    // Set while a live display-mode switch is building its new source: the old capture may
+    // die first (Mutter closes a monitor mirror when a virtual monitor is added), and the
+    // pump must then wait for the new source instead of ending the cast.
+    let swap_pending = Arc::new(AtomicBool::new(false));
     let pump_error: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
 
     let pump_blank = blank_flag.clone();
@@ -770,6 +774,7 @@ async fn run_cast_session(
     let pump_await_idr = await_idr_flag.clone();
     let pump_first_sent = first_frame_sent.clone();
     let pump_exited_w = pump_exited.clone();
+    let pump_swap_pending = swap_pending.clone();
     let pump_err_w = pump_error.clone();
     let pump_metrics = metrics.clone();
 
@@ -961,11 +966,19 @@ async fn run_cast_session(
                     }
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        // Read before polling: the swap is always sent before the flag clears.
+                        let swap_in_flight = pump_swap_pending.load(Ordering::Acquire);
                         // If a live display-mode swap is in flight, accept the new receiver instead of exiting!
                         if let Ok(new_v_rx) = v_swap_rx.try_recv() {
                             v_rx = new_v_rx;
                             src_clock = SourceClockMapper::with_frame_rate(neg_fps);
                             pump_await_idr.store(true, Ordering::Release);
+                            continue;
+                        }
+                        // The old source died before the new one is ready: keep the session
+                        // (and audio) going; the swap is picked up at the top of the loop.
+                        if swap_in_flight {
+                            std::thread::sleep(Duration::from_millis(5));
                             continue;
                         }
                         debug!("[session={}] Video channel closed -> pump exiting", session_id);
@@ -1283,6 +1296,7 @@ async fn run_cast_session(
 
                             // Acquire new capture source FIRST (if user cancels Window picker or it fails,
                             // the current live cast continues uninterrupted!)
+                            swap_pending.store(true, Ordering::Release);
                             match DisplayManager::start_capture(&new_mode).await {
                                 Ok(new_dh) => {
                                     let new_src = VideoSourceKind::PipeWire {
@@ -1365,6 +1379,7 @@ async fn run_cast_session(
                                     );
                                 }
                             }
+                            swap_pending.store(false, Ordering::Release);
                         }
                     }
                 }
