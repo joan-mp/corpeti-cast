@@ -236,6 +236,18 @@ enum Commands {
         /// Do not send a subtitle file
         #[arg(long)]
         no_subtitles: bool,
+        /// Play this audio track (number from `media info`); uses ffmpeg
+        #[arg(long, value_name = "N")]
+        audio: Option<usize>,
+        /// Convert the audio to AAC for TVs that play no sound (DTS, TrueHD...); uses ffmpeg
+        #[arg(long)]
+        convert_audio: bool,
+        /// Put the subtitle file inside the video, for TVs that ignore subtitle files; uses ffmpeg
+        #[arg(long, conflicts_with = "no_subtitles")]
+        embed_subtitles: bool,
+        /// Start at this time (seconds, MM:SS or H:MM:SS)
+        #[arg(long, value_name = "TIME", value_parser = parse_media_time)]
+        start_at: Option<u64>,
     },
     /// Control the file playing on the TV: pause | resume | stop | status | seek <[H:]MM:SS> | volume <0-100>
     Media {
@@ -586,7 +598,16 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Play { file, to, subtitle, no_subtitles } => {
+        Commands::Play { file, to, subtitle, no_subtitles, audio, convert_audio, embed_subtitles, start_at } => {
+            if audio == Some(0) {
+                anyhow::bail!("audio tracks are numbered from 1 (see `corpeti-cast media info FILE`)");
+            }
+            let prepare = corpeti_core::MediaPrepare {
+                audio_track: audio.map(|n| n - 1),
+                convert_audio,
+                embed_subtitles,
+            };
+            let prepare = prepare.is_needed().then_some(prepare);
             let path = std::fs::canonicalize(&file).with_context(|| format!("cannot open {}", file.display()))?;
             let subtitle = match (subtitle, no_subtitles) {
                 (_, true) => Some(String::new()),
@@ -604,6 +625,9 @@ async fn main() -> Result<()> {
                     path: path.to_string_lossy().into_owned(),
                     renderer: to,
                     subtitle,
+                    prepare,
+                    start_at,
+                    resume: false,
                 })
                 .await?;
             print_response(&resp)?;
@@ -616,7 +640,16 @@ async fn main() -> Result<()> {
                     if json {
                         println!("{}", serde_json::to_string(&media)?);
                     } else if !media.active {
-                        println!("Nothing is playing");
+                        match media.error {
+                            Some(e) => println!("Failed: {e}"),
+                            None => println!("Nothing is playing"),
+                        }
+                    } else if let Some(p) = media.prepare_progress {
+                        println!(
+                            "Preparing {} for {}: {p}%",
+                            media.title.as_deref().unwrap_or("?"),
+                            media.renderer_name.as_deref().unwrap_or("?")
+                        );
                     } else {
                         println!(
                             "{} on {}: {:?}  {} / {}{}",
@@ -640,10 +673,17 @@ async fn main() -> Result<()> {
                         .await?;
                     let DaemonResponse::MediaProbe { probe } = resp else { return print_response(&resp) };
                     println!("Length: {}", fmt_media_time(probe.duration_secs));
+                    let mut audio_no = 0;
                     for t in &probe.tracks {
+                        let kind = if t.kind == "audio" {
+                            audio_no += 1;
+                            format!("audio {audio_no}")
+                        } else {
+                            t.kind.clone()
+                        };
                         println!(
                             "  {:<9} {:<8} {:<5}{}{}{}",
-                            t.kind,
+                            kind,
                             t.codec,
                             t.language.as_deref().unwrap_or("-"),
                             t.channels.map(|c| format!(" {c}ch")).unwrap_or_default(),

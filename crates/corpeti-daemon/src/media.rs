@@ -1,17 +1,20 @@
 //! DLNA media casting in the daemon: the file server must outlive the CLI/GUI call.
 
 use crate::engine::CastEngine;
+use crate::prepare;
 use anyhow::{Context, Result, anyhow, bail};
 use corpeti_core::dlna::{
     self, DEFAULT_MEDIA_PORT, MediaCaster, MediaSource, MediaStatus, Renderer,
 };
-use corpeti_core::{MediaAction, MediaProbe, MediaTrack, SessionState};
-use parking_lot::RwLock;
+use corpeti_core::{MediaAction, MediaPrepare, MediaProbe, MediaTrack, SessionState};
+use parking_lot::{Mutex, RwLock};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Port of the media server (`CORPETI_MEDIA_PORT` overrides).
 fn media_port() -> u16 {
@@ -21,10 +24,61 @@ fn media_port() -> u16 {
         .unwrap_or(DEFAULT_MEDIA_PORT)
 }
 
+/// A play request (see `DaemonRequest::PlayMedia`).
+#[derive(Debug, Clone, Default)]
+pub struct PlayRequest {
+    pub path: String,
+    pub renderer: Option<String>,
+    pub subtitle: Option<String>,
+    pub prepare: Option<MediaPrepare>,
+    pub start_at: Option<u64>,
+    pub resume: bool,
+}
+
+/// A video being prepared with ffmpeg before it plays.
+struct PrepareJob {
+    id: uuid::Uuid,
+    title: String,
+    renderer_id: Option<String>,
+    renderer_name: String,
+    mime: String,
+    progress: Arc<AtomicU8>,
+    /// Set when it failed; kept so status can report it until the next play or stop.
+    error: Option<String>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
 #[derive(Default)]
 pub struct MediaService {
     caster: OnceCell<MediaCaster>,
     renderers: RwLock<Vec<Renderer>>,
+    job: Mutex<Option<PrepareJob>>,
+}
+
+fn renderer_id_of(list: &[Renderer], name: &str) -> Option<String> {
+    list.iter().find(|r| r.name == name).map(|r| r.id.clone())
+}
+
+/// Seeks once the TV plays (TVs refuse seeks while loading and resume at a keyframe).
+fn spawn_seek_when_playing(engine: Arc<CastEngine>, start_at: Option<u64>) {
+    let Some(secs) = start_at.filter(|s| *s > 0) else {
+        return;
+    };
+    tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let st = engine.media.status().await;
+            if !st.active {
+                return;
+            }
+            if st.state == Some(dlna::TransportState::Playing) {
+                if let Err(e) = engine.media.control(MediaAction::Seek { secs }).await {
+                    warn!("Could not resume at {secs}s: {e:#}");
+                }
+                return;
+            }
+        }
+    });
 }
 
 impl MediaService {
@@ -53,58 +107,202 @@ impl MediaService {
         pick(&fresh).unwrap_or_else(|| Err(anyhow!("no DLNA media player found on the network")))
     }
 
-    pub async fn play(
-        &self,
-        engine: &CastEngine,
-        path: &str,
-        query: Option<&str>,
-        subtitle: Option<&str>,
-    ) -> Result<String> {
-        let path = Path::new(path);
+    /// Starts playing `req.path`. With `prepare`, ffmpeg first makes a fixed copy in the
+    /// background (status reports its progress) and this returns right away.
+    pub async fn play(&self, engine: &Arc<CastEngine>, req: PlayRequest) -> Result<String> {
+        let path = PathBuf::from(&req.path);
         if !path.is_absolute() {
             bail!("media path must be absolute: {}", path.display());
         }
-        let sub_path = match subtitle.map(str::trim) {
-            None => dlna::find_sidecar_subtitles(path).into_iter().next(),
+        let sub_path = match req.subtitle.as_deref().map(str::trim) {
+            None => dlna::find_sidecar_subtitles(&path).into_iter().next(),
             Some("") => None,
-            Some(p) => Some(std::path::PathBuf::from(p)),
+            Some(p) => Some(PathBuf::from(p)),
         };
-        let sub = match &sub_path {
-            Some(p) => Some(MediaSource::open_subtitle(p)?),
-            None => None,
-        };
-        let source = MediaSource::open(path)?.with_subtitle(sub);
-        let renderer = self.resolve(query, &source.mime).await?;
+        let mime = dlna::mime_for_path(&path)
+            .filter(|m| !m.starts_with("text/"))
+            .with_context(|| {
+                format!(
+                    "{} is not a known video, audio or image type",
+                    path.display()
+                )
+            })?
+            .to_string();
+        let prepare = req.prepare.clone().filter(MediaPrepare::is_needed);
+        if prepare.is_some() && !mime.starts_with("video/") {
+            bail!("only videos can be prepared for the TV");
+        }
+        let renderer = self.resolve(req.renderer.as_deref(), &mime).await?;
+        self.cancel_job();
         // Playing a file replaces Screen Share on that TV; end the Miracast session cleanly.
         let mut note = String::new();
         if active_cast_ip(&engine.state.read()) == Some(renderer.ip) {
             note = " (screen casting to this TV was stopped)".into();
-        }
-        if !note.is_empty() {
             info!(
                 "Stopping the screen cast to {} to play media on it",
                 renderer.name
             );
             engine.stop_cast().await;
         }
-        let title = source.title.clone();
-        let name = renderer.name.clone();
-        self.caster()
-            .await?
-            .play(renderer, source)
-            .await
-            .with_context(|| format!("{name} did not start playback"))?;
-        let subs = sub_path
-            .and_then(|p| {
-                p.file_name()
-                    .map(|n| format!(" with subtitles {}", n.to_string_lossy()))
-            })
+        let title = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Ok(format!("Playing '{title}' on {name}{subs}{note}"))
+        let name = renderer.name.clone();
+
+        let Some(prepare) = prepare else {
+            let sub = sub_path
+                .as_deref()
+                .map(MediaSource::open_subtitle)
+                .transpose()?;
+            let source = MediaSource::open(&path)?.with_subtitle(sub);
+            let start_at = self.start_position(&req).await;
+            self.caster()
+                .await?
+                .play(renderer, source)
+                .await
+                .with_context(|| format!("{name} did not start playback"))?;
+            spawn_seek_when_playing(engine.clone(), start_at);
+            let subs = sub_path
+                .and_then(|p| {
+                    p.file_name()
+                        .map(|n| format!(" with subtitles {}", n.to_string_lossy()))
+                })
+                .unwrap_or_default();
+            return Ok(format!("Playing '{title}' on {name}{subs}{note}"));
+        };
+
+        let encoder = prepare::audio_encoder().await?;
+        let info = probe(&req.path).await?;
+        if info.tracks.is_empty() {
+            bail!("ffprobe is not installed or cannot read this file");
+        }
+        let container =
+            if renderer.plays_type("video/x-matroska") || !renderer.plays_type("video/mp4") {
+                prepare::Container::Matroska
+            } else {
+                prepare::Container::Mp4
+            };
+        let dir = prepare::work_dir();
+        prepare::clean_work_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+        let output = dir.join(format!(
+            "{}.{}",
+            uuid::Uuid::new_v4().simple(),
+            container.extension()
+        ));
+        let charset = sub_path.as_deref().and_then(prepare::subtitle_charset);
+        let args = prepare::ffmpeg_args(&prepare::Plan {
+            input: &path,
+            output: &output,
+            tracks: &info.tracks,
+            options: &prepare,
+            subtitle: sub_path.as_deref(),
+            subtitle_charset: charset,
+            container,
+            audio_encoder: encoder,
+        })?;
+        info!("Preparing '{title}' for {name}: ffmpeg {:?}", args);
+        let progress = Arc::new(AtomicU8::new(0));
+        let job_id = uuid::Uuid::new_v4();
+        let task = tokio::spawn({
+            let engine = engine.clone();
+            let progress = progress.clone();
+            let title = title.clone();
+            async move {
+                let result = async {
+                    prepare::run(args, info.duration_secs, progress).await?;
+                    let mut source = MediaSource::open(&output)?;
+                    // The open file keeps the data until playback ends.
+                    let _ = std::fs::remove_file(&output);
+                    source.title = title.clone();
+                    if !prepare.embed_subtitles {
+                        let sub = sub_path
+                            .as_deref()
+                            .map(MediaSource::open_subtitle)
+                            .transpose()?;
+                        source = source.with_subtitle(sub);
+                    }
+                    let media = &engine.media;
+                    let start_at = media.start_position(&req).await;
+                    let name = renderer.name.clone();
+                    media
+                        .caster()
+                        .await?
+                        .play(renderer, source)
+                        .await
+                        .with_context(|| format!("{name} did not start playback"))?;
+                    spawn_seek_when_playing(engine.clone(), start_at);
+                    anyhow::Ok(())
+                }
+                .await;
+                let _ = std::fs::remove_file(&output);
+                let mut job = engine.media.job.lock();
+                if job.as_ref().is_some_and(|j| j.id == job_id) {
+                    match result {
+                        Ok(()) => *job = None,
+                        Err(e) => {
+                            warn!("Preparing '{title}' failed: {e:#}");
+                            if let Some(j) = job.as_mut() {
+                                j.error = Some(format!("{e:#}"));
+                                j.task = None;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        *self.job.lock() = Some(PrepareJob {
+            id: job_id,
+            title: title.clone(),
+            renderer_id: renderer_id_of(&self.renderers.read(), &name),
+            renderer_name: name.clone(),
+            mime,
+            progress,
+            error: None,
+            task: Some(task),
+        });
+        Ok(format!("Preparing '{title}' for {name}{note}"))
+    }
+
+    /// Where a (re)started file should begin: `start_at`, or with `resume` the position
+    /// the TV is at now.
+    async fn start_position(&self, req: &PlayRequest) -> Option<u64> {
+        if let Some(s) = req.start_at {
+            return Some(s);
+        }
+        if !req.resume {
+            return None;
+        }
+        let caster = self.caster.get()?;
+        caster.status().await.position_secs.filter(|p| *p > 0)
+    }
+
+    fn cancel_job(&self) -> bool {
+        match self.job.lock().take() {
+            Some(job) => {
+                if let Some(task) = job.task {
+                    task.abort(); // drops ffmpeg, which is killed
+                }
+                prepare::clean_work_dir();
+                true
+            }
+            None => false,
+        }
     }
 
     pub async fn control(&self, action: MediaAction) -> Result<String> {
         info!("Media control: {action:?}");
+        if matches!(action, MediaAction::Stop) && self.cancel_job() {
+            if let Some(c) = self.caster.get() {
+                let _ = c.stop().await;
+            }
+            return Ok("Stopped".into());
+        }
+        if self.job.lock().as_ref().is_some_and(|j| j.error.is_none()) {
+            bail!("the video is still being prepared for the TV");
+        }
         let caster = self.caster().await?;
         match action {
             MediaAction::Pause => caster.pause().await.map(|_| "Paused".to_string()),
@@ -122,6 +320,19 @@ impl MediaService {
     }
 
     pub async fn status(&self) -> MediaStatus {
+        if let Some(job) = self.job.lock().as_ref() {
+            return MediaStatus {
+                active: job.error.is_none(),
+                renderer_id: job.renderer_id.clone(),
+                renderer_name: Some(job.renderer_name.clone()),
+                title: Some(job.title.clone()),
+                mime: Some(job.mime.clone()),
+                state: Some(dlna::TransportState::Transitioning),
+                prepare_progress: Some(job.progress.load(Ordering::Relaxed)),
+                error: job.error.clone(),
+                ..MediaStatus::default()
+            };
+        }
         match self.caster.get() {
             Some(c) => c.status().await,
             None => MediaStatus::default(),

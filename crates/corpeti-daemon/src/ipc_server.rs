@@ -206,8 +206,9 @@ async fn dispatch_request(req: DaemonRequest, engine: &Arc<CastEngine>) -> Daemo
                 message: format!("media player search failed: {:#}", e),
             },
         },
-        DaemonRequest::PlayMedia { path, renderer, subtitle } => {
-            match engine.media.play(engine, &path, renderer.as_deref(), subtitle.as_deref()).await {
+        DaemonRequest::PlayMedia { path, renderer, subtitle, prepare, start_at, resume } => {
+            let req = crate::media::PlayRequest { path, renderer, subtitle, prepare, start_at, resume };
+            match engine.media.play(engine, req).await {
                 Ok(message) => DaemonResponse::Ok { message },
                 Err(e) => DaemonResponse::Error {
                     message: format!("{:#}", e),

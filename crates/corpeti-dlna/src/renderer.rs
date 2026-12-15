@@ -37,6 +37,11 @@ impl Renderer {
         self.sink_mimes.is_empty() || self.sink_mimes.iter().any(|m| m.starts_with(kind))
     }
 
+    /// Whether it lists this exact MIME type (true when it lists none).
+    pub fn plays_type(&self, mime: &str) -> bool {
+        self.sink_mimes.is_empty() || self.sink_mimes.iter().any(|m| m.eq_ignore_ascii_case(mime))
+    }
+
     /// Whether it plays video (true when unknown).
     pub fn plays_video(&self) -> bool {
         self.plays("video/")

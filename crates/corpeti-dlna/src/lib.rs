@@ -38,6 +38,9 @@ pub struct MediaStatus {
     /// File name of the external subtitle sent with the media.
     #[serde(default)]
     pub subtitle: Option<String>,
+    /// Percent done while the file is being prepared (converted) before playing.
+    #[serde(default)]
+    pub prepare_progress: Option<u8>,
 }
 
 #[derive(Clone)]

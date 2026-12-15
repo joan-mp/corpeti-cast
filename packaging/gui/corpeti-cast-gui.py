@@ -175,6 +175,10 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.current_media_path: str | None = None
         self.media_probe: dict | None = None
         self._syncing_subs = False
+        # ffmpeg preparation of the current file and its chosen subtitle file ("" = off)
+        self.media_prepare: dict = {}
+        self.media_subtitle_choice: str | None = None
+        self._last_media_error: str | None = None
 
         self._build_ui()
         self._bootstrap_async()
@@ -351,7 +355,26 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.media_subs_row.set_visible(False)
         self.media_box.append(self.media_subs_row)
 
-        # Tracks inside the file: the TV's own player switches them
+        # ffmpeg fixes (a moment of preparation, then the TV plays a fixed copy)
+        self.media_audio_row = Adw.ComboRow(title="Audio")
+        self.media_audio_row.set_model(Gtk.StringList.new([]))
+        self.media_audio_row.connect("notify::selected", self._on_media_audio_selected)
+        self.media_audio_row.set_visible(False)
+        self.media_box.append(self.media_audio_row)
+
+        self.media_convert_row = Adw.SwitchRow(title="Convert Audio for the TV")
+        self.media_convert_row.connect("notify::active", self._on_media_convert_toggled)
+        self.media_convert_row.set_visible(False)
+        self.media_box.append(self.media_convert_row)
+
+        self.media_embed_row = Adw.SwitchRow(
+            title="Put Subtitles Inside the Video", subtitle="For TVs that don't show subtitle files"
+        )
+        self.media_embed_row.connect("notify::active", self._on_media_embed_toggled)
+        self.media_embed_row.set_visible(False)
+        self.media_box.append(self.media_embed_row)
+
+        # Subtitle tracks inside the file: the TV's own player switches them
         self.media_tracks_row = Adw.ActionRow(subtitle="Switch them with the TV remote")
         self.media_tracks_row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
         self.media_tracks_row.set_visible(False)
@@ -596,8 +619,11 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         if path:
             self.play_path(path)
 
-    def play_path(self, path: str, subtitle: str | None = None, resume_at: int | None = None) -> None:
-        """Plays `path`; `subtitle` None = automatic, "" = none, else a subtitle file."""
+    def play_path(
+        self, path: str, subtitle: str | None = None, prepare: dict | None = None, resume: bool = False
+    ) -> None:
+        """Plays `path`; `subtitle` None = automatic, "" = none, else a subtitle file.
+        `prepare` asks ffmpeg for a fixed copy first; `resume` starts where the TV is now."""
         renderer = self._selected_renderer()
         if renderer is None:
             self.pending_file = path
@@ -615,12 +641,18 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         if path != self.current_media_path:
             self.media_probe = None
         self.current_media_path = path
+        self.media_prepare = dict(prepare or {})
+        self.media_subtitle_choice = subtitle
+        self._last_media_error = None
         title = os.path.splitext(os.path.basename(path))[0]
         self.media = {"active": True, "title": title, "renderer_name": renderer.get("name"), "state": "transitioning"}
         self._apply_media_ui()
-        request = {"cmd": "play_media", "path": path, "renderer": renderer.get("id")}
+        request = {"cmd": "play_media", "path": path, "renderer": renderer.get("id"), "resume": resume}
         if subtitle is not None:
             request["subtitle"] = subtitle
+        if any(self.media_prepare.values()):
+            request["prepare"] = self.media_prepare
+            self.media["prepare_progress"] = 0
 
         def worker():
             self.daemon.ensure_running()
@@ -633,16 +665,6 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
                 GLib.idle_add(self._show_error, "Could not reach corpeti-castd daemon.")
             elif resp.get("status") == "error":
                 GLib.idle_add(self._show_error, resp.get("message", "Playback failed"))
-            elif resume_at:
-                # Wait until the TV plays, then go back to where it was.
-                for _ in range(20):
-                    st = self.daemon.request({"cmd": "get_media_status"}, timeout=8.0) or {}
-                    if (st.get("media") or {}).get("state") == "playing":
-                        self.daemon.request(
-                            {"cmd": "media_control", "action": {"action": "seek", "secs": resume_at}}, timeout=10.0
-                        )
-                        break
-                    time.sleep(0.5)
             GLib.idle_add(self._schedule_media_poll)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -660,16 +682,55 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         def label(t: dict) -> str:
             return t.get("title") or (t.get("language") or "").upper() or t.get("codec", "?")
 
-        audio = [label(t) for t in tracks if t.get("kind") == "audio"]
+        audio = [t for t in tracks if t.get("kind") == "audio"]
         subs = [label(t) for t in tracks if t.get("kind") == "subtitle"]
+        self._syncing_subs = True
+        self.media_audio_row.set_model(
+            Gtk.StringList.new([f"{i + 1}. {label(t)} · {self._audio_desc(t)}" for i, t in enumerate(audio)])
+        )
+        self._syncing_subs = False
         parts = []
-        if len(audio) > 1:
-            parts.append(f"{len(audio)} audio tracks: " + ", ".join(audio))
         if subs:
             parts.append(f"{len(subs)} subtitle track{'s' if len(subs) > 1 else ''} inside: " + ", ".join(subs))
         self.media_tracks_row.set_title(GLib.markup_escape_text(" · ".join(parts)))
         self._apply_media_ui()
         return False
+
+    @staticmethod
+    def _audio_desc(t: dict) -> str:
+        names = {"dts": "DTS", "truehd": "TrueHD", "eac3": "E-AC-3", "ac3": "AC-3", "aac": "AAC", "mp3": "MP3",
+                 "opus": "Opus", "vorbis": "Vorbis", "flac": "FLAC"}
+        codec = names.get(t.get("codec", ""), (t.get("codec") or "?").upper())
+        ch = t.get("channels")
+        layout = {1: "mono", 2: "stereo", 6: "5.1", 8: "7.1"}.get(ch, f"{ch} ch" if ch else "")
+        return f"{codec} {layout}".strip()
+
+    def _audio_tracks(self) -> list[dict]:
+        return [t for t in (self.media_probe or {}).get("tracks") or [] if t.get("kind") == "audio"]
+
+    def _default_audio_index(self) -> int:
+        audio = self._audio_tracks()
+        return next((i for i, t in enumerate(audio) if t.get("default")), 0)
+
+    def _current_subtitle_path(self) -> str:
+        """Subtitle file in use: the one chosen here, else the first found next to the video."""
+        if self.media_subtitle_choice is not None:
+            return self.media_subtitle_choice
+        files = (self.media_probe or {}).get("external_subtitles") or []
+        return files[0] if files else ""
+
+    def _restart_media(self, subtitle: str | None = None, **changes) -> None:
+        """Plays the current file again with other options, from where the TV is."""
+        if not self.current_media_path:
+            return
+        prepare = dict(self.media_prepare)
+        prepare.update(changes)
+        if prepare.get("audio_track") == self._default_audio_index():
+            prepare["audio_track"] = None
+        sub = subtitle if subtitle is not None else self._current_subtitle_path()
+        if not sub:
+            prepare["embed_subtitles"] = False
+        self.play_path(self.current_media_path, subtitle=sub, prepare=prepare, resume=True)
 
     def _on_media_subtitle_selected(self, row: Adw.ComboRow, _pspec) -> None:
         if self._syncing_subs or not self.media_probe or not self.current_media_path:
@@ -677,10 +738,28 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         files = self.media_probe.get("external_subtitles") or []
         idx = row.get_selected()
         choice = "" if idx == 0 or idx > len(files) else files[idx - 1]
-        current = self.media.get("subtitle") or ""
-        if os.path.basename(choice) == current:
+        if choice == self._current_subtitle_path():
             return
-        self.play_path(self.current_media_path, subtitle=choice, resume_at=self.media.get("position_secs"))
+        self._restart_media(subtitle=choice)
+
+    def _on_media_audio_selected(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._syncing_subs or not self.media_probe:
+            return
+        idx = row.get_selected()
+        current = self.media_prepare.get("audio_track")
+        if idx == (current if current is not None else self._default_audio_index()):
+            return
+        self._restart_media(audio_track=idx)
+
+    def _on_media_convert_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._syncing_subs or bool(self.media_prepare.get("convert_audio")) == row.get_active():
+            return
+        self._restart_media(convert_audio=row.get_active())
+
+    def _on_media_embed_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
+        if self._syncing_subs or bool(self.media_prepare.get("embed_subtitles")) == row.get_active():
+            return
+        self._restart_media(embed_subtitles=row.get_active())
 
     def _media_action(self, action: dict) -> None:
         def worker():
@@ -741,6 +820,10 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self._media_poll_busy = False
         if isinstance(resp, dict) and resp.get("status") == "media_status":
             self.media = resp.get("media") or {"active": False}
+            err = self.media.get("error")
+            if not self.media.get("active") and err and err != self._last_media_error:
+                self._last_media_error = err
+                self._show_error(err)
             self._apply_media_ui()
         return False
 
@@ -760,7 +843,10 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             "no_media": "Stopped",
         }.get(state, "Playing")
         self.media_row.set_title(GLib.markup_escape_text(m.get("title") or "Media"))
-        if m.get("error"):
+        preparing = m.get("prepare_progress")
+        if preparing is not None:
+            self.media_row.set_subtitle(GLib.markup_escape_text(f"Preparing for {where}… {preparing}%"))
+        elif m.get("error"):
             self.media_row.set_subtitle(GLib.markup_escape_text(f"Lost contact with {where}"))
         else:
             self.media_row.set_subtitle(GLib.markup_escape_text(f"{label} on {where}"))
@@ -778,7 +864,8 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         dur = m.get("duration_secs")
         pos = m.get("position_secs")
         self.media_seek_row.set_visible(not mime.startswith("image/"))
-        self.media_seek.set_sensitive(bool(dur))
+        self.media_seek.set_sensitive(bool(dur) and preparing is None)
+        self.media_playpause_btn.set_sensitive(preparing is None)
         self.media_dur_label.set_label(self._fmt_time(dur))
         if time.monotonic() >= self._seek_block_until:
             self.media_seek.set_range(0, max(1, dur or 1))
@@ -792,14 +879,38 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         probe = self.media_probe if same_file else None
         sub_files = (probe or {}).get("external_subtitles") or []
         self.media_subs_row.set_visible(bool(sub_files))
-        if sub_files and state != "transitioning":
+        settled = state != "transitioning" or preparing is not None
+        self._syncing_subs = True
+        if sub_files and settled:
+            # Embedded subtitles are not sent as a file, so the choice made here is the truth.
+            current = (
+                os.path.basename(self._current_subtitle_path())
+                if self.media_prepare.get("embed_subtitles")
+                else m.get("subtitle")
+            )
             names = [os.path.basename(p) for p in sub_files]
-            current = m.get("subtitle")
             idx = names.index(current) + 1 if current in names else 0
             if self.media_subs_row.get_selected() != idx:
-                self._syncing_subs = True
                 self.media_subs_row.set_selected(idx)
-                self._syncing_subs = False
+        # ffmpeg fixes: only with track information (ffprobe) and for videos
+        audio = self._audio_tracks() if probe and mime.startswith("video/") else []
+        self.media_audio_row.set_visible(len(audio) > 1)
+        chosen = self.media_prepare.get("audio_track")
+        chosen = chosen if chosen is not None else self._default_audio_index()
+        if audio and self.media_audio_row.get_selected() != chosen:
+            self.media_audio_row.set_selected(chosen)
+        self.media_convert_row.set_visible(bool(audio))
+        if audio:
+            track = audio[min(chosen, len(audio) - 1)]
+            if track.get("codec") in ("dts", "truehd", "mlp"):
+                hint = f"{self._audio_desc(track)}: many TVs can't play it. No sound? Turn this on."
+            else:
+                hint = "No sound? Converts the audio to AAC first (takes a moment)"
+            self.media_convert_row.set_subtitle(GLib.markup_escape_text(hint))
+            self.media_convert_row.set_active(bool(self.media_prepare.get("convert_audio")))
+        self.media_embed_row.set_visible(bool(audio) and bool(self._current_subtitle_path()))
+        self.media_embed_row.set_active(bool(self.media_prepare.get("embed_subtitles")))
+        self._syncing_subs = False
         self.media_tracks_row.set_visible(bool(probe) and bool(self.media_tracks_row.get_title()))
 
         vol = m.get("volume")
