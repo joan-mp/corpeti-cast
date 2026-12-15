@@ -305,6 +305,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "corpeti-dlna"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "parking_lot",
+ "serde",
+ "socket2 0.5.10",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "corpeti-media"
 version = "0.3.1"
 dependencies = [

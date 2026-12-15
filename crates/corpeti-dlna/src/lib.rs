@@ -1,0 +1,139 @@
+//! Cast media files to a TV over DLNA/UPnP, the way phone "cast" buttons do.
+//!
+//! Unlike Miracast, nothing is encoded here: the TV is told to play a URL and
+//! fetches the file itself from [`MediaServer`], so it plays at the file's own
+//! quality with the TV's player (and its remote control).
+
+pub mod http;
+pub mod renderer;
+pub mod server;
+pub mod xml;
+
+pub use renderer::{discover, MediaInfo, Position, Renderer, TransportState};
+pub use server::{local_ip_for, mime_for_path, MediaServer, MediaSource, DEFAULT_MEDIA_PORT};
+
+use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tracing::{info, warn};
+
+/// What the caster is playing, for UIs (serialized over IPC and JNI).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaStatus {
+    pub active: bool,
+    pub renderer_id: Option<String>,
+    pub renderer_name: Option<String>,
+    pub title: Option<String>,
+    pub mime: Option<String>,
+    pub state: Option<TransportState>,
+    pub position_secs: Option<u64>,
+    pub duration_secs: Option<u64>,
+    pub volume: Option<u8>,
+    /// Set when the renderer stopped answering.
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+struct Playing {
+    renderer: Renderer,
+    title: String,
+    mime: String,
+}
+
+/// One media server plus the renderer it is currently playing on.
+pub struct MediaCaster {
+    server: MediaServer,
+    current: Mutex<Option<Playing>>,
+}
+
+impl MediaCaster {
+    /// Binds the media server on `port`, or on a free port if that one is taken
+    /// (a firewall may then block the TV).
+    pub async fn new(port: u16) -> Result<Self> {
+        let server = match MediaServer::bind(port).await {
+            Ok(s) => s,
+            Err(e) if port != 0 => {
+                warn!("{e:#}; using a random port, which a firewall may block");
+                MediaServer::bind(0).await?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self { server, current: Mutex::new(None) })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    fn playing(&self) -> Result<Playing> {
+        self.current.lock().clone().ok_or_else(|| anyhow!("nothing is playing"))
+    }
+
+    /// Serves `source` and tells `renderer` to play it.
+    pub async fn play(&self, renderer: Renderer, source: MediaSource) -> Result<()> {
+        let local_ip = local_ip_for(renderer.ip)?;
+        self.server.clear();
+        let media_title = source.title.clone();
+        let mime = source.mime.clone();
+        let size = source.size;
+        let url = self.server.publish(Arc::new(source), local_ip);
+        info!("Casting '{media_title}' ({mime}, {size} bytes) to {} via {url}", renderer.name);
+        let media = MediaInfo { url, title: media_title.clone(), mime: mime.clone(), size: Some(size) };
+        if let Err(e) = renderer.load_and_play(&media).await {
+            self.server.clear();
+            return Err(e);
+        }
+        *self.current.lock() = Some(Playing { renderer, title: media_title, mime });
+        Ok(())
+    }
+
+    pub async fn pause(&self) -> Result<()> {
+        self.playing()?.renderer.pause().await
+    }
+
+    pub async fn resume(&self) -> Result<()> {
+        self.playing()?.renderer.play().await
+    }
+
+    pub async fn seek(&self, secs: u64) -> Result<()> {
+        self.playing()?.renderer.seek(secs).await
+    }
+
+    pub async fn set_volume(&self, volume: u8) -> Result<()> {
+        self.playing()?.renderer.set_volume(volume).await
+    }
+
+    /// Stops playback on the TV and stops serving the file.
+    pub async fn stop(&self) -> Result<()> {
+        let playing = self.current.lock().take();
+        self.server.clear();
+        match playing {
+            Some(p) => p.renderer.stop().await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn status(&self) -> MediaStatus {
+        let Some(p) = self.current.lock().clone() else { return MediaStatus::default() };
+        let mut st = MediaStatus {
+            active: true,
+            renderer_id: Some(p.renderer.id.clone()),
+            renderer_name: Some(p.renderer.name.clone()),
+            title: Some(p.title),
+            mime: Some(p.mime),
+            ..MediaStatus::default()
+        };
+        let (state, pos, vol) = tokio::join!(p.renderer.transport_state(), p.renderer.position(), p.renderer.volume());
+        match state {
+            Ok(s) => st.state = Some(s),
+            Err(e) => st.error = Some(format!("{e:#}")),
+        }
+        if let Ok(pos) = pos {
+            st.position_secs = pos.position_secs;
+            st.duration_secs = pos.duration_secs;
+        }
+        st.volume = vol.ok();
+        st
+    }
+}
