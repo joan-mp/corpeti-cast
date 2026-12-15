@@ -38,6 +38,18 @@ const PORTAL_SERVICE: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_SC_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 
+const SHELL_PICKER_SERVICE: &str = "dev.corpeti.Cast.Shell";
+const SHELL_PICKER_PATH: &str = "/dev/corpeti/Cast/Shell";
+const SHELL_PICKER_IFACE: &str = "dev.corpeti.Cast.Shell";
+
+/// Outcome of asking the GNOME Shell extension's native live-thumbnail window picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellWindowPick {
+    Selected(u64),
+    Cancelled,
+    Unavailable,
+}
+
 /// Output of starting display capture — PipeWire node ID + optional portal FD.
 #[derive(Debug)]
 pub struct CaptureSource {
@@ -291,10 +303,24 @@ impl DisplayManager {
     /// Starts screen capture according to `DisplayMode` (Extend = real virtual monitor in System Settings;
     /// Mirror = direct physical monitor capture; PresentWindow = private single-window Chromecast-style cast!).
     pub async fn start_capture(mode: &DisplayMode) -> Result<DisplayCaptureHandle> {
-        if matches!(mode, DisplayMode::PresentWindow) {
-            // Private single-window capture uses XDG Desktop Portal Window picker (`types=2`),
-            // streaming ONLY the chosen window and hiding notifications/notes on your laptop!
-            return Self::start_portal_capture(mode).await;
+        if matches!(mode, DisplayMode::PresentWindow { window_id: None }) {
+            // Prefer our native GNOME Shell live-thumbnail window picker (`dev.corpeti.Cast.Shell`)
+            // + Mutter `RecordWindow` so both the GTK4 GUI and CLI get the clean picker with zero
+            // XDG Portal popup. Falls back seamlessly to XDG Portal when the extension isn't active.
+            match Self::pick_window_via_shell("").await {
+                ShellWindowPick::Selected(wid) => {
+                    let resolved = DisplayMode::PresentWindow {
+                        window_id: Some(wid),
+                    };
+                    return Self::start_mutter_capture(&resolved).await;
+                }
+                ShellWindowPick::Cancelled => {
+                    bail!("Window selection cancelled");
+                }
+                ShellWindowPick::Unavailable => {
+                    return Self::start_portal_capture(mode).await;
+                }
+            }
         }
         match Self::start_mutter_capture(mode).await {
             Ok(handle) => Ok(handle),
@@ -408,8 +434,19 @@ impl DisplayManager {
                 info!("Mirroring physical monitor '{}' via Mutter ScreenCast", target_connector);
                 (sp, false, None)
             }
-            DisplayMode::PresentWindow => {
-                bail!("PresentWindow uses XDG Desktop Portal window picker");
+            DisplayMode::PresentWindow { window_id: Some(wid) } => {
+                let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+                opts.insert("window-id", Value::from(*wid));
+                opts.insert("cursor-mode", Value::from(1u32));
+                let sp: OwnedObjectPath = session
+                    .call("RecordWindow", &(opts,))
+                    .await
+                    .with_context(|| format!("Mutter RecordWindow(window-id={wid}) failed"))?;
+                info!("Capturing single window id={} via Mutter ScreenCast", wid);
+                (sp, false, None)
+            }
+            DisplayMode::PresentWindow { window_id: None } => {
+                bail!("PresentWindow without window_id uses XDG Desktop Portal window picker");
             }
         };
 
@@ -615,6 +652,52 @@ impl DisplayManager {
         Ok(())
     }
 
+    /// Asks our GNOME Shell extension (`dev.corpeti.Cast.Shell`) to show the native
+    /// live-thumbnail window picker modal and return the chosen `Meta.Window` ID.
+    pub async fn pick_window_via_shell(device_label: &str) -> ShellWindowPick {
+        let Ok(conn) = Connection::session().await else {
+            return ShellWindowPick::Unavailable;
+        };
+        let Ok(dbus) = Proxy::new(
+            &conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        else {
+            return ShellWindowPick::Unavailable;
+        };
+        let has_owner: bool = dbus
+            .call("NameHasOwner", &(SHELL_PICKER_SERVICE,))
+            .await
+            .unwrap_or(false);
+        if !has_owner {
+            return ShellWindowPick::Unavailable;
+        }
+        let Ok(picker) = Proxy::new(
+            &conn,
+            SHELL_PICKER_SERVICE,
+            SHELL_PICKER_PATH,
+            SHELL_PICKER_IFACE,
+        )
+        .await
+        else {
+            return ShellWindowPick::Unavailable;
+        };
+        match picker.call::<_, _, u64>("PickWindow", &(device_label,)).await {
+            Ok(0) => ShellWindowPick::Cancelled,
+            Ok(wid) => {
+                info!("GNOME Shell picker selected window id={}", wid);
+                ShellWindowPick::Selected(wid)
+            }
+            Err(e) => {
+                warn!("GNOME Shell window picker failed ({e:#}); falling back to XDG Portal");
+                ShellWindowPick::Unavailable
+            }
+        }
+    }
+
     /// Universal Wayland fallback via `org.freedesktop.portal.ScreenCast` (KDE/Hyprland/Sway/etc.).
     async fn start_portal_capture(mode: &DisplayMode) -> Result<DisplayCaptureHandle> {
         let conn = Connection::session().await.context("connect to session D-Bus")?;
@@ -642,7 +725,7 @@ impl DisplayManager {
         let source_types: u32 = match mode {
             DisplayMode::Extend { .. } => 4, // Virtual display ONLY — never expose physical desktop!
             DisplayMode::Mirror { .. } => 1,
-            DisplayMode::PresentWindow => 2, // Single Window only (private app/tab cast!)
+            DisplayMode::PresentWindow { .. } => 2, // Single Window only (private app/tab cast!)
         };
         sel_opts.insert("types", Value::from(source_types));
         sel_opts.insert("multiple", Value::from(false));

@@ -160,9 +160,15 @@ impl CastEngine {
         *self.active_config.write() = Some(config.clone());
         *self.active_device_ip.write() = device.ip;
         *self.latest_telemetry.write() = None;
+        let needs_window_pick = !config.synthetic_source
+            && matches!(config.display_mode, DisplayMode::PresentWindow { window_id: None });
         *self.state.write() = SessionState::ConnectingTransport {
             device_name: device.name.clone(),
-            detail: format!("Initializing {} transport...", device.protocol),
+            detail: if needs_window_pick {
+                "Choose a window to cast...".into()
+            } else {
+                format!("Initializing {} transport...", device.protocol)
+            },
         };
 
         let handle = ActiveCastHandle {
@@ -175,6 +181,44 @@ impl CastEngine {
 
         let engine = self.clone();
         tokio::spawn(async move {
+            let mut config = config;
+            // In Single-Window mode, ask the user WHICH window to cast BEFORE touching the TV
+            // so the TV doesn't switch to a black cast screen until a window is actually chosen
+            // (and pressing Cancel exits cleanly to Idle with no error banner!).
+            if !config.synthetic_source
+                && matches!(config.display_mode, DisplayMode::PresentWindow { window_id: None })
+            {
+                match DisplayManager::pick_window_via_shell(&device.name).await {
+                    corpeti_media::ShellWindowPick::Selected(wid) => {
+                        config.display_mode = DisplayMode::PresentWindow {
+                            window_id: Some(wid),
+                        };
+                        *engine.active_config.write() = Some(config.clone());
+                    }
+                    corpeti_media::ShellWindowPick::Cancelled => {
+                        info!("[session={}] Window selection cancelled before connecting to '{}'", session_id, device.name);
+                        if engine.active_session_id.load(Ordering::Acquire) == session_id {
+                            *engine.state.write() = SessionState::Idle;
+                            *engine.active_device_ip.write() = None;
+                            *engine.latest_telemetry.write() = None;
+                            let mut guard = engine.active_handle.lock().await;
+                            if guard.as_ref().map(|h| h.session_id) == Some(session_id) {
+                                *guard = None;
+                            }
+                        }
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    corpeti_media::ShellWindowPick::Unavailable => {
+                        // Shell extension not running -> fall back to XDG Portal inside start_capture
+                    }
+                }
+                if stop_flag.load(Ordering::Relaxed) {
+                    let _ = done_tx.send(());
+                    return;
+                }
+            }
+
             let result = if device.protocol == CastProtocol::Chromecast {
                 crate::chromecast::run_chromecast_session(
                     session_id,
@@ -507,7 +551,7 @@ async fn run_cast_session(
             refresh_hz,
             ..
         } => (*width, *height, *refresh_hz),
-        DisplayMode::Mirror { .. } | DisplayMode::PresentWindow => {
+        DisplayMode::Mirror { .. } | DisplayMode::PresentWindow { .. } => {
             (config.video.width, config.video.height, config.video.fps)
         }
     };
@@ -638,7 +682,7 @@ async fn run_cast_session(
             node_id: dh.source.pipewire_node_id,
             fd: dh.source.raw_fd(),
             is_virtual: dh.source.virtual_monitor_created,
-            is_window: matches!(config.display_mode, DisplayMode::PresentWindow),
+            is_window: matches!(config.display_mode, DisplayMode::PresentWindow { .. }),
         };
         display_handle = Some(dh);
         src
@@ -1211,7 +1255,9 @@ async fn run_cast_session(
                                 *height = neg_h;
                                 *refresh_hz = neg_fps;
                             }
-                            if new_mode == config.display_mode {
+                            if new_mode == config.display_mode
+                                && !matches!(new_mode, DisplayMode::PresentWindow { window_id: None })
+                            {
                                 continue;
                             }
                             if config.synthetic_source {
@@ -1243,7 +1289,7 @@ async fn run_cast_session(
                                         node_id: new_dh.source.pipewire_node_id,
                                         fd: new_dh.source.raw_fd(),
                                         is_virtual: new_dh.source.virtual_monitor_created,
-                                        is_window: matches!(new_mode, DisplayMode::PresentWindow),
+                                        is_window: matches!(new_mode, DisplayMode::PresentWindow { .. }),
                                     };
                                     let swap_layout_restore = match new_mode {
                                         DisplayMode::Extend {

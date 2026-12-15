@@ -161,6 +161,9 @@ enum Commands {
         /// Physical monitor connector to mirror when --mode mirror (e.g. eDP-1)
         #[arg(long)]
         connector: Option<String>,
+        /// Compositor window ID to cast directly when --mode window (GNOME Mutter Meta.Window id)
+        #[arg(long)]
+        window_id: Option<u64>,
         #[arg(long, value_enum, default_value_t = AudioArg::Tv)]
         audio: AudioArg,
         #[arg(long, value_enum, default_value_t = AudioCodecArg::Lpcm)]
@@ -202,6 +205,9 @@ enum Commands {
         /// Physical monitor connector to mirror when switching to mirror (e.g. eDP-1)
         #[arg(long)]
         connector: Option<String>,
+        /// Compositor window ID to cast directly when switching to window (GNOME Mutter Meta.Window id)
+        #[arg(long)]
+        window_id: Option<u64>,
         #[arg(long, value_enum, default_value_t = PositionArg::Right)]
         position: PositionArg,
     },
@@ -405,6 +411,7 @@ async fn main() -> Result<()> {
             fps,
             scale,
             connector,
+            window_id,
             audio,
             audio_codec,
             video_codec,
@@ -455,7 +462,7 @@ async fn main() -> Result<()> {
                     scale,
                 },
                 ModeArg::Mirror => DisplayMode::Mirror { connector },
-                ModeArg::Window => DisplayMode::PresentWindow,
+                ModeArg::Window => DisplayMode::PresentWindow { window_id },
             };
 
             let config = CastSessionConfig {
@@ -541,6 +548,7 @@ async fn main() -> Result<()> {
         Commands::Mode {
             mode,
             connector,
+            window_id,
             position,
         } => {
             let display_mode = match mode {
@@ -557,7 +565,7 @@ async fn main() -> Result<()> {
                     scale: 1.0,
                 },
                 ModeArg::Mirror => DisplayMode::Mirror { connector },
-                ModeArg::Window => DisplayMode::PresentWindow,
+                ModeArg::Window => DisplayMode::PresentWindow { window_id },
             };
             let resp = client
                 .request(&DaemonRequest::SetDisplayMode { mode: display_mode })

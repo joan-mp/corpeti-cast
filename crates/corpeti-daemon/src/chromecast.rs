@@ -61,7 +61,7 @@ pub async fn run_chromecast_session(
             refresh_hz,
             ..
         } => (*width, *height, *refresh_hz),
-        DisplayMode::Mirror { .. } | DisplayMode::PresentWindow => {
+        DisplayMode::Mirror { .. } | DisplayMode::PresentWindow { .. } => {
             (config.video.width, config.video.height, config.video.fps)
         }
     };
@@ -226,7 +226,7 @@ pub async fn run_chromecast_session(
             node_id: dh.source.pipewire_node_id,
             fd: dh.source.raw_fd(),
             is_virtual: dh.source.virtual_monitor_created,
-            is_window: matches!(config.display_mode, DisplayMode::PresentWindow),
+            is_window: matches!(config.display_mode, DisplayMode::PresentWindow { .. }),
         };
         display_handle = Some(dh);
         src
@@ -699,7 +699,10 @@ pub async fn run_chromecast_session(
                                 *height = req_h;
                                 *refresh_hz = req_fps;
                             }
-                            if new_mode == config.display_mode || config.synthetic_source {
+                            if (new_mode == config.display_mode
+                                && !matches!(new_mode, DisplayMode::PresentWindow { window_id: None }))
+                                || config.synthetic_source
+                            {
                                 config.display_mode = new_mode;
                                 *engine.active_config.write() = Some(config.clone());
                                 continue;
@@ -719,7 +722,7 @@ pub async fn run_chromecast_session(
                                         node_id: new_dh.source.pipewire_node_id,
                                         fd: new_dh.source.raw_fd(),
                                         is_virtual: new_dh.source.virtual_monitor_created,
-                                        is_window: matches!(new_mode, DisplayMode::PresentWindow),
+                                        is_window: matches!(new_mode, DisplayMode::PresentWindow { .. }),
                                     };
                                     let swap_layout_restore = match new_mode {
                                         DisplayMode::Extend { position, scale, .. } => {

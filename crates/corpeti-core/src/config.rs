@@ -42,7 +42,13 @@ pub enum DisplayMode {
     },
     /// Chromecast-style private single-window cast (streams ONLY the chosen window,
     /// hiding your desktop, notifications, and speaker notes from the TV!).
-    PresentWindow,
+    PresentWindow {
+        /// Optional compositor window ID (e.g. GNOME Mutter `Meta.Window.get_id()`).
+        /// When set, Mutter `RecordWindow` captures that window directly without
+        /// opening the XDG Desktop Portal picker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<u64>,
+    },
 }
 
 impl Default for DisplayMode {
@@ -383,5 +389,24 @@ mod tests {
         assert_eq!(SinkLatencyMode::parse("off"), Some(SinkLatencyMode::Off));
         assert_eq!(SinkLatencyMode::parse("fast"), None);
         assert_eq!(SinkLatencyMode::Off.wfd_value(), None);
+    }
+
+    #[test]
+    fn present_window_json_is_backward_compatible() {
+        let legacy: DisplayMode = serde_json::from_str(r#"{"type":"present_window"}"#).unwrap();
+        assert_eq!(legacy, DisplayMode::PresentWindow { window_id: None });
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"type":"present_window"}"#
+        );
+
+        let with_id: DisplayMode =
+            serde_json::from_str(r#"{"type":"present_window","window_id":12345}"#).unwrap();
+        assert_eq!(
+            with_id,
+            DisplayMode::PresentWindow {
+                window_id: Some(12345)
+            }
+        );
     }
 }
