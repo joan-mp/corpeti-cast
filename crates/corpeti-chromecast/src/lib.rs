@@ -6,6 +6,7 @@
 
 pub mod channel;
 pub mod discovery;
+pub mod hls;
 pub mod media;
 pub mod proto;
 pub mod streaming;
@@ -18,7 +19,14 @@ pub use discovery::{
     CAP_AUDIO_OUT, CAP_MULTIZONE_GROUP, CAP_VIDEO_OUT, ChromecastDevice, DEFAULT_CHROMECAST_PORT,
     discover, parse_googlecast_packet,
 };
-pub use media::{CastMediaLoad, CastMediaStatus, CastPlayerState, ChromecastMediaClient, srt_to_vtt};
+pub use hls::{
+    FetchedResponse, HlsBoostPlan, build_highest_quality_hls, fetch_url, resolve_proxy_target,
+    resolve_relative_url, rewrite_child_playlist,
+};
+pub use media::{
+    ActiveCastMedia, CastMediaLoad, CastMediaStatus, CastPlayerState, ChromecastMediaClient,
+    inspect_active_media, srt_to_vtt,
+};
 pub use streaming::{
     CastStreamingConfig, CastStreamingSender, FeedbackSummary, FrameCrypto,
     NegotiatedCastStreaming, NegotiatedStream, RtpPacketizer, negotiate_offer_answer,

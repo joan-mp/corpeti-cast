@@ -235,6 +235,13 @@ struct Entry {
 
 type Entries = Arc<Mutex<HashMap<String, Arc<Entry>>>>;
 
+struct HlsProxyRoute {
+    master_playlist: Arc<Vec<u8>>,
+    upstream_base_url: String,
+}
+
+type HlsRoutes = Arc<Mutex<HashMap<String, Arc<HlsProxyRoute>>>>;
+
 /// URLs of a published media file and its subtitle.
 #[derive(Debug, Clone)]
 pub struct Published {
@@ -245,6 +252,7 @@ pub struct Published {
 pub struct MediaServer {
     port: u16,
     entries: Entries,
+    hls_routes: HlsRoutes,
     task: JoinHandle<()>,
 }
 
@@ -262,11 +270,13 @@ impl MediaServer {
             .with_context(|| format!("media server cannot listen on TCP port {port}"))?;
         let port = listener.local_addr()?.port();
         let entries: Entries = Arc::default();
-        let task = tokio::spawn(accept_loop(listener, entries.clone()));
+        let hls_routes: HlsRoutes = Arc::default();
+        let task = tokio::spawn(accept_loop(listener, entries.clone(), hls_routes.clone()));
         info!("Media server listening on TCP port {port}");
         Ok(Self {
             port,
             entries,
+            hls_routes,
             task,
         })
     }
@@ -308,19 +318,45 @@ impl MediaServer {
         Published { url, subtitle_url }
     }
 
+    /// Publishes a same-origin HLS quality-boost proxy route (`/hls/<token>/master.m3u8`)
+    /// that serves `master_playlist` and transparently proxies child playlists and segments
+    /// from `upstream_base_url`.
+    pub fn publish_hls_proxy(
+        &self,
+        master_playlist: Vec<u8>,
+        upstream_base_url: String,
+        local_ip: IpAddr,
+    ) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let host = match local_ip {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            v4 => v4.to_string(),
+        };
+        self.hls_routes.lock().insert(
+            token.clone(),
+            Arc::new(HlsProxyRoute {
+                master_playlist: Arc::new(master_playlist),
+                upstream_base_url,
+            }),
+        );
+        format!("http://{host}:{}/hls/{token}/master.m3u8", self.port)
+    }
+
     /// Stops serving everything published so far.
     pub fn clear(&self) {
         self.entries.lock().clear();
+        self.hls_routes.lock().clear();
     }
 }
 
-async fn accept_loop(listener: TcpListener, entries: Entries) {
+async fn accept_loop(listener: TcpListener, entries: Entries, hls_routes: HlsRoutes) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let entries = entries.clone();
+                let hls_routes = hls_routes.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve(stream, &entries).await {
+                    if let Err(e) = serve(stream, &entries, &hls_routes).await {
                         debug!("media client {peer}: {e:#}");
                     }
                 });
@@ -387,7 +423,7 @@ async fn read_head(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<Option<S
     }
 }
 
-async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
+async fn serve(mut stream: TcpStream, entries: &Entries, hls_routes: &HlsRoutes) -> Result<()> {
     let _ = stream.set_nodelay(true);
     // Keep-alive: TVs probe with HEAD and range GETs on one connection.
     let mut pending = Vec::new();
@@ -418,6 +454,13 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
                 "Connection: keep-alive\r\n\r\n",
             );
             stream.write_all(resp.as_bytes()).await?;
+            if close {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = target.strip_prefix("/hls/") {
+            serve_hls_proxy(&mut stream, method, rest, hls_routes, close).await?;
             if close {
                 break;
             }
@@ -499,6 +542,114 @@ async fn serve(mut stream: TcpStream, entries: &Entries) -> Result<()> {
         if close {
             break;
         }
+    }
+    Ok(())
+}
+
+async fn serve_hls_proxy(
+    stream: &mut TcpStream,
+    method: &str,
+    rest: &str,
+    hls_routes: &HlsRoutes,
+    close: bool,
+) -> Result<()> {
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    if !is_head && !method.eq_ignore_ascii_case("GET") {
+        stream
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+    let Some((token, subpath)) = rest.split_once('/') else {
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+    let Some(route) = hls_routes.lock().get(token).cloned() else {
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+
+    let (body, content_type): (Vec<u8>, String) = if subpath == "master.m3u8" {
+        (
+            route.master_playlist.as_ref().clone(),
+            "application/vnd.apple.mpegurl".into(),
+        )
+    } else {
+        let Some(upstream) =
+            corpeti_chromecast::resolve_proxy_target(&route.upstream_base_url, subpath)
+        else {
+            stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            return Ok(());
+        };
+        let fetched = match corpeti_chromecast::fetch_url(&upstream).await {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("HLS proxy upstream error for {upstream}: {e:#}");
+                stream
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
+        let lower_path = subpath
+            .split('?')
+            .next()
+            .unwrap_or(subpath)
+            .to_ascii_lowercase();
+        let is_playlist = lower_path.ends_with(".m3u8")
+            || fetched
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("mpegurl"));
+        if is_playlist {
+            let text = String::from_utf8_lossy(&fetched.bytes);
+            let rewritten = corpeti_chromecast::rewrite_child_playlist(
+                &fetched.final_url,
+                &format!("/hls/{token}/"),
+                &text,
+            );
+            (rewritten.into_bytes(), "application/vnd.apple.mpegurl".into())
+        } else if lower_path.ends_with(".vtt") || lower_path.ends_with(".webvtt") {
+            (fetched.bytes, "text/vtt".into())
+        } else if lower_path.ends_with(".ts") {
+            (fetched.bytes, "video/mp2t".into())
+        } else if lower_path.ends_with(".m4s") || lower_path.ends_with(".mp4") {
+            (fetched.bytes, "video/mp4".into())
+        } else {
+            (
+                fetched.bytes,
+                fetched
+                    .content_type
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+            )
+        }
+    };
+
+    let conn_hdr = if close { "close" } else { "keep-alive" };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-cache\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+         Access-Control-Allow-Headers: *\r\n\
+         Connection: {conn_hdr}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    if !is_head {
+        stream.write_all(&body).await?;
     }
     Ok(())
 }

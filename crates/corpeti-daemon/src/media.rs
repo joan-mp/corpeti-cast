@@ -270,6 +270,89 @@ impl MediaService {
         Ok(format!("Preparing '{title}' for {name}{note}"))
     }
 
+    /// The known Chromecasts another app is casting a boostable stream to. Uses the renderers
+    /// found by the last scan; UIs poll this to show a Boost button only when it would work.
+    pub async fn boostable_streams(&self) -> Vec<corpeti_core::dlna::BoostableStream> {
+        let list = self.renderers.read().clone();
+        if !list.iter().any(|r| r.is_chromecast()) {
+            return Vec::new();
+        }
+        match self.caster().await {
+            Ok(caster) => caster.boostable_streams(&list).await,
+            Err(e) => {
+                warn!("Cannot check Chromecast streams: {e:#}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Inspects an active Chromecast HLS stream (e.g. 3Cat, RTVE Play, live TV apps) and
+    /// reloads it locked to its highest-resolution variant (typically 1080p) via the daemon's
+    /// same-origin HLS proxy.
+    pub async fn boost_chromecast(
+        &self,
+        engine: &Arc<CastEngine>,
+        renderer_query: Option<&str>,
+    ) -> Result<String> {
+        self.cancel_job();
+        let mut list = self.renderers.read().clone();
+        if list.is_empty() || !list.iter().any(|r| r.is_chromecast()) {
+            list = self.discover(3).await?;
+        }
+        let chromecasts: Vec<Renderer> = list
+            .into_iter()
+            .filter(|r| r.is_chromecast() && r.plays_video())
+            .collect();
+        if chromecasts.is_empty() {
+            bail!("No video-capable Chromecast found on the network");
+        }
+
+        let target = if let Some(q) = renderer_query {
+            let ql = q.trim().to_ascii_lowercase();
+            chromecasts
+                .into_iter()
+                .find(|r| {
+                    r.id.to_ascii_lowercase() == ql
+                        || r.ip.to_string() == ql
+                        || r.name.to_ascii_lowercase().contains(&ql)
+                })
+                .ok_or_else(|| anyhow!("No Chromecast matching '{q}' found"))?
+        } else if chromecasts.len() == 1 {
+            chromecasts.into_iter().next().unwrap()
+        } else {
+            // Multiple Chromecasts: pick whichever one is currently playing an HLS stream.
+            let mut found = None;
+            for r in chromecasts {
+                if let Ok(Some(active)) =
+                    corpeti_core::chromecast::inspect_active_media(r.ip, r.chromecast_port()).await
+                    && active.is_hls()
+                {
+                    found = Some(r);
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                anyhow!("No Chromecast is currently playing an HLS stream (specify one with --to)")
+            })?
+        };
+
+        if *engine.active_device_ip.read() == Some(target.ip) {
+            engine.stop_cast().await;
+        }
+
+        let caster = self.caster().await?;
+        let info = caster.boost_chromecast(target).await?;
+        let before = info
+            .before_resolution
+            .as_deref()
+            .unwrap_or("auto");
+        let mbps = info.bandwidth_kbps as f64 / 1000.0;
+        Ok(format!(
+            "Boosted '{}' on {}: {} -> {} ({:.1} Mbps)",
+            info.title, info.renderer_name, before, info.target_resolution, mbps
+        ))
+    }
+
     /// Where a (re)started file should begin: `start_at`, or with `resume` the position
     /// the TV is at now.
     async fn start_position(&self, req: &PlayRequest) -> Option<u64> {

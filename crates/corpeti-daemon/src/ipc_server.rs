@@ -230,5 +230,16 @@ async fn dispatch_request(req: DaemonRequest, engine: &Arc<CastEngine>) -> Daemo
         DaemonRequest::GetMediaStatus => DaemonResponse::MediaStatus {
             media: engine.media.status().await,
         },
+        DaemonRequest::ListBoostable => DaemonResponse::Boostable {
+            streams: engine.media.boostable_streams().await,
+        },
+        DaemonRequest::BoostCast { renderer } => {
+            match engine.media.boost_chromecast(engine, renderer.as_deref()).await {
+                Ok(message) => DaemonResponse::Ok { message },
+                Err(e) => DaemonResponse::Error {
+                    message: format!("{:#}", e),
+                },
+            }
+        }
     }
 }

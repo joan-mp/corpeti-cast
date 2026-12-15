@@ -171,6 +171,58 @@ pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeMe
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeBoostChromecast(
+    mut env: JNIEnv,
+    _class: JClass,
+    renderer_json: JString,
+) -> jstring {
+    ensure_logging();
+    let res = (|| -> Result<String> {
+        let raw = jstr_to_string(&mut env, renderer_json)?;
+        let renderer: Renderer = serde_json::from_str(&raw).context("bad renderer")?;
+        let caster = caster()?;
+        let info = runtime().block_on(caster.boost_chromecast(renderer))?;
+        Ok(serde_json::to_string(&info)?)
+    })();
+    match res {
+        Ok(json) => {
+            set_last_error("");
+            string_to_jstr(&mut env, &json)
+        }
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            string_to_jstr(&mut env, "")
+        }
+    }
+}
+
+/// Of the renderers in `renderers_json` (a JSON array as `nativeScanRenderers` gave them),
+/// the Chromecasts another app is casting a boostable stream to, as a JSON array. Blocks up
+/// to a few seconds: call it off the main thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeBoostableJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    renderers_json: JString,
+) -> jstring {
+    ensure_logging();
+    let res = (|| -> Result<String> {
+        let raw = jstr_to_string(&mut env, renderers_json)?;
+        let renderers: Vec<Renderer> = serde_json::from_str(&raw).context("bad renderers")?;
+        let caster = caster()?;
+        let streams = runtime().block_on(caster.boostable_streams(&renderers));
+        Ok(serde_json::to_string(&streams)?)
+    })();
+    match res {
+        Ok(json) => string_to_jstr(&mut env, &json),
+        Err(e) => {
+            set_last_error(format!("{e:#}"));
+            string_to_jstr(&mut env, "[]")
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_corpeti_cast_nativebridge_CorpetiNative_nativeMimeForName(
     mut env: JNIEnv,
     _class: JClass,

@@ -17,8 +17,12 @@ pub use server::{
     mime_for_path,
 };
 
-use anyhow::{Result, anyhow};
-use corpeti_chromecast::{CastMediaLoad, CastPlayerState, ChromecastMediaClient, srt_to_vtt};
+use anyhow::{Result, anyhow, bail};
+use corpeti_chromecast::{
+    ActiveCastMedia, CastMediaLoad, CastPlayerState, ChromecastMediaClient, HlsBoostPlan,
+    build_highest_quality_hls, fetch_url,
+    inspect_active_media, srt_to_vtt,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -78,6 +82,105 @@ fn map_cast_state(s: CastPlayerState) -> TransportState {
         CastPlayerState::Buffering => TransportState::Transitioning,
         CastPlayerState::Idle => TransportState::Stopped,
         CastPlayerState::Unknown => TransportState::Unknown,
+    }
+}
+
+/// Summary returned when boosting an active Chromecast HLS stream to its highest quality.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoostedCastInfo {
+    pub renderer_name: String,
+    pub title: String,
+    pub stream_type: String,
+    pub before_resolution: Option<String>,
+    pub target_resolution: String,
+    pub bandwidth_kbps: u64,
+    pub variant_count: usize,
+}
+
+/// A Chromecast that another app is casting a boostable stream to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoostableStream {
+    pub renderer_id: String,
+    pub renderer_name: String,
+    /// What the sender called it, when it said.
+    pub title: Option<String>,
+    /// What the Chromecast is decoding now, when it says.
+    pub current_resolution: Option<String>,
+    /// The best quality the stream offers.
+    pub best_resolution: String,
+}
+
+const HLS_MIME: &str = "application/x-mpegurl";
+const BOOST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What a boost works from: the stream on the Chromecast and its best-quality plan.
+struct BoostCandidate {
+    active: ActiveCastMedia,
+    plan: HlsBoostPlan,
+    local_ip: std::net::IpAddr,
+}
+
+/// Checks that `renderer` is a Chromecast another app is casting an HLS stream to, with
+/// more than one quality to choose from, and plans the best one. Errors say why not.
+async fn prepare_boost(renderer: &Renderer) -> Result<BoostCandidate> {
+    if !renderer.is_chromecast() {
+        bail!("'{}' is not a Chromecast device", renderer.name);
+    }
+    let active = inspect_active_media(renderer.ip, renderer.chromecast_port())
+        .await?
+        .ok_or_else(|| anyhow!("Nothing is currently playing on '{}'", renderer.name))?;
+    let Some(hls_url) = active.hls_url.clone() else {
+        bail!(
+            "'{}' is playing '{}' ({}), but no HLS (.m3u8) stream URL was found in it; \
+             only HLS streams can be boosted",
+            renderer.name,
+            active.title,
+            if active.content_type.is_empty() {
+                "unknown type"
+            } else {
+                &active.content_type
+            }
+        );
+    };
+    let local_ip = local_ip_for(renderer.ip)?;
+    if hls_url.starts_with(&format!("http://{local_ip}:")) {
+        bail!("'{}' is already playing the boosted stream", renderer.name);
+    }
+
+    let fetched = fetch_url(&hls_url).await?;
+    let manifest_text = String::from_utf8(fetched.bytes)
+        .map_err(|_| anyhow!("HLS master playlist is not valid UTF-8"))?;
+    let plan = build_highest_quality_hls(&fetched.final_url, &manifest_text)?;
+    if plan.variant_count < 2 {
+        // Also what an already-boosted stream (ours or another device's) looks like.
+        bail!(
+            "'{}' is already playing the only quality this stream offers{}",
+            renderer.name,
+            match (plan.chosen_width, plan.chosen_height) {
+                (Some(w), Some(h)) => format!(" ({w}x{h})"),
+                _ => String::new(),
+            }
+        );
+    }
+    Ok(BoostCandidate {
+        active,
+        plan,
+        local_ip,
+    })
+}
+
+/// The sender's title, unless it is only the receiver's player engine
+/// ("Bitmovin Player v8 - Stable"), which means nothing on the TV or in the app.
+fn friendly_title(active: &ActiveCastMedia) -> Option<String> {
+    let generic = active.title == active.display_name
+        && active.display_name.to_ascii_lowercase().contains("player");
+    (!generic && !active.title.is_empty()).then(|| active.title.clone())
+}
+
+fn plan_resolution(plan: &HlsBoostPlan) -> String {
+    match (plan.chosen_width, plan.chosen_height) {
+        (Some(w), Some(h)) => format!("{w}x{h}"),
+        _ => format!("{} kbps", plan.chosen_bandwidth / 1000),
     }
 }
 
@@ -205,6 +308,139 @@ impl MediaCaster {
             subtitle: subtitle_name,
         });
         Ok(())
+    }
+
+    /// The Chromecasts among `renderers` that another app is casting a boostable stream to:
+    /// HLS with more than one quality, not boosted yet. Checked in parallel; a Chromecast
+    /// that does not answer in time is left out.
+    pub async fn boostable_streams(&self, renderers: &[Renderer]) -> Vec<BoostableStream> {
+        let boosted_ip = self.current.lock().as_ref().and_then(|p| match &p.backend {
+            ActiveBackend::Chromecast { renderer, .. } if p.mime == HLS_MIME => Some(renderer.ip),
+            _ => None,
+        });
+        let mut set = tokio::task::JoinSet::new();
+        for r in renderers
+            .iter()
+            .filter(|r| r.is_chromecast() && r.plays_video() && Some(r.ip) != boosted_ip)
+            .cloned()
+        {
+            set.spawn(async move {
+                let c = tokio::time::timeout(BOOST_PROBE_TIMEOUT, prepare_boost(&r))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let current_resolution = match (c.active.video_width, c.active.video_height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+                    _ => None,
+                };
+                Some(BoostableStream {
+                    renderer_id: r.id.clone(),
+                    renderer_name: r.name.clone(),
+                    title: friendly_title(&c.active),
+                    current_resolution,
+                    best_resolution: plan_resolution(&c.plan),
+                })
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(b)) = res {
+                out.push(b);
+            }
+        }
+        out.sort_by(|a, b| a.renderer_name.cmp(&b.renderer_name));
+        out
+    }
+
+    /// Inspects whatever HLS stream is currently playing on a Chromecast (e.g. from 3Cat,
+    /// RTVE Play, or any live TV/IPTV app), locks its master playlist to the highest resolution
+    /// variant (typically 1080p) via our same-origin LAN proxy, and reloads it on `CC1AD845`.
+    pub async fn boost_chromecast(&self, renderer: Renderer) -> Result<BoostedCastInfo> {
+        let BoostCandidate {
+            active,
+            plan,
+            local_ip,
+        } = prepare_boost(&renderer).await?;
+        let port = renderer.chromecast_port();
+
+        // Custom receivers (Bitmovin...) often report live channels as BUFFERED with no
+        // duration; a media playlist without #EXT-X-ENDLIST is live.
+        let stream_type = if active.stream_type == "LIVE" || active.duration_secs.is_some() {
+            active.stream_type.clone()
+        } else {
+            match fetch_url(&plan.chosen_variant_url).await {
+                Ok(v) => {
+                    let text = String::from_utf8_lossy(&v.bytes);
+                    if text.contains("#EXTM3U") && !text.contains("#EXT-X-ENDLIST") {
+                        "LIVE".to_string()
+                    } else {
+                        active.stream_type.clone()
+                    }
+                }
+                Err(e) => {
+                    warn!("Could not read HLS variant playlist to detect live: {e:#}");
+                    active.stream_type.clone()
+                }
+            }
+        };
+
+        let mut active = active;
+        active.title = friendly_title(&active).unwrap_or_else(|| {
+            if stream_type == "LIVE" { "Live stream" } else { "Stream" }.into()
+        });
+
+        let target_resolution = plan_resolution(&plan);
+        self.server.clear();
+        let proxy_url = self.server.publish_hls_proxy(
+            plan.master_playlist.into_bytes(),
+            plan.upstream_base_url,
+            local_ip,
+        );
+
+        let before_resolution = match (active.video_width, active.video_height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
+            _ => None,
+        };
+        let bandwidth_kbps = plan.chosen_bandwidth / 1000;
+
+        info!(
+            "Boosting Chromecast '{}' ('{}'): {:?} -> {} ({} kbps) via {}",
+            renderer.name, active.title, before_resolution, target_resolution, bandwidth_kbps, proxy_url
+        );
+
+        let client = Arc::new(ChromecastMediaClient::connect(renderer.ip, port).await?);
+        if let Err(e) = client
+            .load_stream(
+                &proxy_url,
+                HLS_MIME,
+                &stream_type,
+                &active.title,
+                active.poster_url.as_deref(),
+                active.current_time,
+            )
+            .await
+        {
+            self.server.clear();
+            return Err(e);
+        }
+
+        let renderer_name = renderer.name.clone();
+        *self.current.lock() = Some(Playing {
+            backend: ActiveBackend::Chromecast { renderer, client },
+            title: format!("{} ({})", active.title, target_resolution),
+            mime: HLS_MIME.into(),
+            subtitle: None,
+        });
+
+        Ok(BoostedCastInfo {
+            renderer_name,
+            title: active.title,
+            stream_type,
+            before_resolution,
+            target_resolution,
+            bandwidth_kbps,
+            variant_count: plan.variant_count,
+        })
     }
 
     pub async fn pause(&self) -> Result<()> {

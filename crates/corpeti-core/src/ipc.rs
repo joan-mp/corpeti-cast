@@ -1,5 +1,5 @@
 use crate::{AudioRoutingMode, CastDevice, CastSessionConfig, DisplayMode, SessionState, TelemetrySnapshot};
-use corpeti_dlna::{MediaStatus, Renderer};
+use corpeti_dlna::{BoostableStream, MediaStatus, Renderer};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -67,6 +67,14 @@ pub enum DaemonRequest {
     ProbeMedia { path: String },
     MediaControl { action: MediaAction },
     GetMediaStatus,
+    /// Inspects an active Chromecast HLS stream (e.g. from 3Cat/RTVE/live TV apps) and locks it
+    /// to its highest-resolution variant (typically 1080p) via the daemon's same-origin proxy.
+    BoostCast {
+        #[serde(default)]
+        renderer: Option<String>,
+    },
+    /// The Chromecasts another app is casting a boostable stream to (not boosted yet).
+    ListBoostable,
 }
 
 /// One audio or subtitle track inside a media file.
@@ -196,6 +204,9 @@ pub enum DaemonResponse {
     },
     MediaProbe {
         probe: MediaProbe,
+    },
+    Boostable {
+        streams: Vec<BoostableStream>,
     },
     Error {
         message: String,

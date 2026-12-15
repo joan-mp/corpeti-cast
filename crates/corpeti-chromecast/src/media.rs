@@ -5,8 +5,9 @@
 //! alongside DLNA/UPnP renderers.
 
 use crate::channel::{APP_DEFAULT_MEDIA_RECEIVER, CastChannel, NS_MEDIA, RunningApp};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -40,6 +41,231 @@ pub struct CastMediaStatus {
     pub position_secs: Option<u64>,
     pub duration_secs: Option<u64>,
     pub volume: Option<u8>,
+}
+
+/// Details about media currently playing on a Chromecast (even if launched by another app).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveCastMedia {
+    pub app_id: String,
+    pub display_name: String,
+    pub transport_id: String,
+    pub content_id: String,
+    pub content_type: String,
+    /// The HLS master playlist URL, wherever the sender put it: `contentId`, `contentUrl`,
+    /// or inside a custom receiver's JSON source config (e.g. Bitmovin's `{"hls": ...}`).
+    #[serde(default)]
+    pub hls_url: Option<String>,
+    pub stream_type: String,
+    /// Media duration as reported by the receiver; `None` for live or not-yet-known.
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    pub title: String,
+    pub poster_url: Option<String>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
+    pub current_time: Option<f64>,
+    pub player_state: String,
+}
+
+impl ActiveCastMedia {
+    /// Returns true when an HTTP(S) HLS playlist was found for the active Chromecast item.
+    pub fn is_hls(&self) -> bool {
+        self.hls_url.is_some()
+    }
+}
+
+fn is_http_url(s: &str) -> bool {
+    let l = s.trim_start().to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+/// Finds the HLS playlist URL in a Cast `media` object. The Default Media Receiver and most
+/// apps put the URL in `contentId` or `contentUrl`; custom receivers (Bitmovin, Shaka/CAF
+/// apps...) often put a JSON source config in `contentId` or `customData` instead.
+pub(crate) fn find_hls_url(media: &Value) -> Option<String> {
+    let ct = media
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hls_type = ct.contains("mpegurl") || ct.contains("hls");
+    for key in ["contentUrl", "contentId"] {
+        if let Some(u) = media.get(key).and_then(Value::as_str).map(str::trim)
+            && is_http_url(u)
+            && (hls_type || u.to_ascii_lowercase().contains(".m3u8"))
+        {
+            return Some(u.to_string());
+        }
+    }
+    let embedded = media
+        .get("contentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with('{') || s.starts_with('['))
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    embedded
+        .iter()
+        .chain(media.get("customData"))
+        .find_map(|v| hls_in_json(v, 0))
+}
+
+/// Looks for an HLS URL in a JSON source config: an `hls` key (a URL string, or an object
+/// with `url`/`src`) wins; otherwise the first HTTP(S) string that mentions `.m3u8`.
+fn hls_in_json(v: &Value, depth: usize) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    if let Some(h) = v.get("hls") {
+        let direct = h.as_str().or_else(|| {
+            h.get("url")
+                .or_else(|| h.get("src"))
+                .and_then(Value::as_str)
+        });
+        if let Some(u) = direct.map(str::trim).filter(|u| is_http_url(u)) {
+            return Some(u.to_string());
+        }
+    }
+    match v {
+        Value::String(s) if is_http_url(s) && s.to_ascii_lowercase().contains(".m3u8") => {
+            Some(s.trim().to_string())
+        }
+        Value::Array(a) => a.iter().find_map(|x| hls_in_json(x, depth + 1)),
+        Value::Object(o) => o.values().find_map(|x| hls_in_json(x, depth + 1)),
+        _ => None,
+    }
+}
+
+/// The title a sender gave the media, if any: Cast metadata first, then a `title` in a
+/// custom receiver's JSON source config.
+fn find_title(media: &Value) -> Option<String> {
+    let from_meta = media
+        .get("metadata")
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_str);
+    let from_source = || {
+        media
+            .get("contentId")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+            .and_then(|v| v.get("title").and_then(Value::as_str).map(str::to_string))
+    };
+    from_meta
+        .map(str::to_string)
+        .or_else(from_source)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// The poster image a sender gave the media: Cast metadata first, then a `poster` in a
+/// custom receiver's JSON source config.
+fn find_poster(media: &Value) -> Option<String> {
+    media
+        .get("metadata")
+        .and_then(|m| m.get("images"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|img| img.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            media
+                .get("contentId")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                .and_then(|v| v.get("poster").and_then(Value::as_str).map(str::to_string))
+        })
+        .filter(|u| is_http_url(u))
+}
+
+/// Connects to a Chromecast and inspects whatever media is currently playing on it
+/// (for example, a live TV stream launched from a phone app like 3Cat or RTVE).
+pub async fn inspect_active_media(ip: IpAddr, port: u16) -> Result<Option<ActiveCastMedia>> {
+    let channel = CastChannel::connect(ip, port).await?;
+    let recv = channel.receiver_status().await?;
+    let Some(app) = recv
+        .apps
+        .into_iter()
+        .find(|a| !a.transport_id.is_empty() && a.namespaces.iter().any(|n| n == NS_MEDIA))
+    else {
+        return Ok(None);
+    };
+    channel.connect_destination(&app.transport_id).await?;
+    let resp = channel
+        .request(
+            &app.transport_id,
+            NS_MEDIA,
+            json!({ "type": "GET_STATUS" }),
+            Duration::from_secs(6),
+        )
+        .await?;
+    let Some(first) = resp
+        .get("status")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(None);
+    };
+    let Some(media) = first.get("media") else {
+        return Ok(None);
+    };
+    let content_id = media
+        .get("contentId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if content_id.is_empty() {
+        return Ok(None);
+    }
+    let content_type = media
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let stream_type = media
+        .get("streamType")
+        .and_then(Value::as_str)
+        .unwrap_or("BUFFERED")
+        .to_string();
+    let title = find_title(media).unwrap_or_else(|| app.display_name.clone());
+    let poster_url = find_poster(media);
+    let hls_url = find_hls_url(media);
+    let duration_secs = media
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| *d > 0.0);
+    let video_width = first
+        .get("videoInfo")
+        .and_then(|v| v.get("width"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let video_height = first
+        .get("videoInfo")
+        .and_then(|v| v.get("height"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let current_time = first.get("currentTime").and_then(Value::as_f64);
+    let player_state = first
+        .get("playerState")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN")
+        .to_string();
+
+    Ok(Some(ActiveCastMedia {
+        app_id: app.app_id,
+        display_name: app.display_name,
+        transport_id: app.transport_id,
+        content_id,
+        content_type,
+        hls_url,
+        stream_type,
+        duration_secs,
+        title,
+        poster_url,
+        video_width,
+        video_height,
+        current_time,
+        player_state,
+    }))
 }
 
 /// Parameters for loading a media URL onto Chromecast's Default Media Receiver.
@@ -133,6 +359,58 @@ impl ChromecastMediaClient {
                 Duration::from_secs(15),
             )
             .await?;
+        if resp.get("type").and_then(Value::as_str) == Some("LOAD_FAILED") {
+            bail!("Chromecast failed to load media: {resp}");
+        }
+        self.record_media_session(&resp);
+        Ok(())
+    }
+
+    /// Loads a LIVE or BUFFERED stream URL (such as a boosted HLS master playlist) onto `CC1AD845`.
+    pub async fn load_stream(
+        &self,
+        url: &str,
+        mime: &str,
+        stream_type: &str,
+        title: &str,
+        poster_url: Option<&str>,
+        start_time: Option<f64>,
+    ) -> Result<()> {
+        let mut metadata = json!({
+            "metadataType": 1,
+            "title": title,
+        });
+        if let Some(poster) = poster_url {
+            metadata["images"] = json!([{ "url": poster }]);
+        }
+        let mut payload = json!({
+            "type": "LOAD",
+            "autoplay": true,
+            "media": {
+                "contentId": url,
+                "contentType": mime,
+                "streamType": stream_type,
+                "metadata": metadata,
+            },
+        });
+        if stream_type != "LIVE"
+            && let Some(t) = start_time
+            && t > 1.0
+        {
+            payload["currentTime"] = json!(t);
+        }
+        let resp = self
+            .channel
+            .request(
+                &self.app.transport_id,
+                NS_MEDIA,
+                payload,
+                Duration::from_secs(15),
+            )
+            .await?;
+        if resp.get("type").and_then(Value::as_str) == Some("LOAD_FAILED") {
+            bail!("Chromecast failed to load boosted stream: {resp}");
+        }
         self.record_media_session(&resp);
         Ok(())
     }
@@ -378,6 +656,48 @@ mod tests {
     use super::*;
     use crate::channel::{NS_CONNECTION, NS_RECEIVER, RECEIVER_ID, SENDER_ID};
     use crate::proto::{CastMessage, read_frame, write_frame};
+
+    #[test]
+    fn finds_hls_url_in_plain_content_id() {
+        let m = json!({ "contentId": "https://cdn.example.com/live/master.m3u8", "contentType": "" });
+        assert_eq!(find_hls_url(&m).as_deref(), Some("https://cdn.example.com/live/master.m3u8"));
+        let m = json!({ "contentId": "https://cdn.example.com/live/playlist", "contentType": "application/x-mpegURL" });
+        assert_eq!(find_hls_url(&m).as_deref(), Some("https://cdn.example.com/live/playlist"));
+        let m = json!({ "contentId": "asset-42", "contentUrl": "https://cdn.example.com/a.m3u8?t=1" });
+        assert_eq!(find_hls_url(&m).as_deref(), Some("https://cdn.example.com/a.m3u8?t=1"));
+    }
+
+    #[test]
+    fn finds_hls_url_in_bitmovin_source_config() {
+        // What 3Cat's Bitmovin receiver reports: the source config as a JSON string.
+        let m = json!({
+            "contentId": "{\"subtitleTracks\":[],\"poster\":\"https://img.example.com/p.jpg\",\"progressive\":[],\"options\":{\"startOffset\":-20},\"hls\":\"https://live.example.com/super3-hls/master.m3u8\"}",
+            "contentType": "application/json",
+            "duration": null,
+            "metadata": { "images": [], "metadataType": 0 },
+        });
+        assert_eq!(
+            find_hls_url(&m).as_deref(),
+            Some("https://live.example.com/super3-hls/master.m3u8")
+        );
+        assert_eq!(find_poster(&m).as_deref(), Some("https://img.example.com/p.jpg"));
+        assert_eq!(find_title(&m), None);
+    }
+
+    #[test]
+    fn finds_hls_url_in_custom_data_and_skips_dash_only() {
+        let m = json!({
+            "contentId": "abc",
+            "contentType": "video/mp4",
+            "customData": { "sources": [{ "src": "https://x.example.com/v.m3u8", "type": "hls" }] },
+        });
+        assert_eq!(find_hls_url(&m).as_deref(), Some("https://x.example.com/v.m3u8"));
+        let m = json!({
+            "contentId": "{\"dash\":\"https://x.example.com/v.mpd\"}",
+            "contentType": "application/json",
+        });
+        assert_eq!(find_hls_url(&m), None);
+    }
 
     #[test]
     fn converts_srt_to_webvtt() {

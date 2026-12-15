@@ -267,6 +267,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Lock the stream another app is casting to a Chromecast (e.g. 3Cat, RTVE, live TV) to the best quality it offers
+    Boost {
+        /// Chromecast name, IP, or id (default: auto-detect the Chromecast playing HLS)
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Freeze the current frame on the TV ("Hold Slide") while you freely edit on your laptop
     Freeze {
         #[arg(value_enum)]
@@ -730,6 +736,13 @@ async fn main() -> Result<()> {
                     println!("{:<36} {:<11} {:<16} {}", r.name, r.protocol, r.ip, r.id);
                 }
             }
+        }
+        Commands::Boost { to } => {
+            println!("Inspecting the Chromecast stream and locking its best quality...");
+            let resp = client
+                .request(&DaemonRequest::BoostCast { renderer: to })
+                .await?;
+            print_response(&resp)?;
         }
         Commands::Freeze { state } => {
             let enabled = matches!(state, ToggleArg::On);
