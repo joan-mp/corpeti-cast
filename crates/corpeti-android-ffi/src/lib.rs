@@ -42,6 +42,8 @@ pub const EVENT_TEARDOWN: i32 = 4;
 pub const EVENT_LOCAL_IDR_REQUESTED: i32 = 5;
 
 #[cfg(target_os = "android")]
+mod media;
+
 mod android_log {
     use std::ffi::CString;
     use std::fmt::Write as _;

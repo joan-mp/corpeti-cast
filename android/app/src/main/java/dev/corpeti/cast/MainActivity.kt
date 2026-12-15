@@ -25,6 +25,14 @@ import dev.corpeti.cast.discovery.TvDiscoveryManager
 import dev.corpeti.cast.nativebridge.DiscoveredTv
 import dev.corpeti.cast.service.CastForegroundService
 import dev.corpeti.cast.service.CastUiState
+import dev.corpeti.cast.service.MediaCastController
+import dev.corpeti.cast.service.PickedMedia
+import dev.corpeti.cast.nativebridge.CorpetiNative
+import dev.corpeti.cast.nativebridge.MediaRenderer
+import dev.corpeti.cast.ui.MediaActions
+import dev.corpeti.cast.ui.MediaUiState
+import android.net.Uri
+import androidx.compose.runtime.remember
 import dev.corpeti.cast.ui.CastScreen
 import dev.corpeti.cast.ui.theme.CorpetiCastTheme
 
@@ -37,6 +45,24 @@ class MainActivity : ComponentActivity() {
     private var selectedDeviceId by mutableStateOf<String?>(null)
     private var pendingTarget: DiscoveredTv? = null
     private var startingCast = false
+
+    /** Media player chosen in "Play on" (null = automatic). */
+    private var selectedRendererId by mutableStateOf<String?>(null)
+    /** A file shared/opened/picked that waits for a player. */
+    private var pendingMedia by mutableStateOf<PickedMedia?>(null)
+    private var localMediaError by mutableStateOf<String?>(null)
+
+    private val pickMediaLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { onMediaPicked(it, fromPicker = true) } }
+
+    private val pickSubtitleLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { onSubtitlePicked(it) } }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -73,6 +99,14 @@ class MainActivity : ComponentActivity() {
                 val castState by CastForegroundService.state.collectAsState()
                 val devices by discovery.devices.collectAsState()
                 val scanning by discovery.scanning.collectAsState()
+                val renderers by MediaCastController.renderers.collectAsState()
+                val playback by MediaCastController.playback.collectAsState()
+                val mediaError by MediaCastController.error.collectAsState()
+                val selectedRenderer = defaultRenderer(renderers, devices.firstOrNull { it.id == selectedDeviceId }?.ip)
+
+                LaunchedEffect(renderers, pendingMedia) {
+                    maybePlayPending(renderers)
+                }
 
                 LaunchedEffect(castState) {
                     if (castState !is CastUiState.Idle) {
@@ -117,11 +151,131 @@ class MainActivity : ComponentActivity() {
                         settings = updated
                         settingsStore.save(updated)
                     },
+                    mediaState = MediaUiState(
+                        playback = playback,
+                        renderers = renderers,
+                        selectedRenderer = selectedRenderer,
+                        pending = pendingMedia,
+                        error = localMediaError ?: mediaError,
+                    ),
+                    mediaActions = remember {
+                        MediaActions(
+                            onPickFile = { pickMediaLauncher.launch(arrayOf("video/*", "audio/*", "image/*")) },
+                            onPlayPending = {
+                                val media = pendingMedia
+                                val r = currentRenderer()
+                                if (media != null && r != null) playOn(media, r)
+                            },
+                            onDismissPending = { pendingMedia = null },
+                            onSelectRenderer = { selectedRendererId = it.id },
+                            onPause = { MediaCastController.pause() },
+                            onResume = { MediaCastController.resume() },
+                            onStop = { MediaCastController.stop(this@MainActivity) },
+                            onSeek = { MediaCastController.seek(it) },
+                            onVolume = { MediaCastController.setVolume(it) },
+                            // Subtitle MIME types are inconsistent (text/plain, application/x-subrip...).
+                            onChooseSubtitles = { pickSubtitleLauncher.launch(arrayOf("*/*")) },
+                            onRemoveSubtitles = { MediaCastController.changeSubtitle(this@MainActivity, null) },
+                            onDismissError = {
+                                localMediaError = null
+                                MediaCastController.clearError()
+                            },
+                        )
+                    },
                 )
             }
         }
 
         discovery.startScan()
+        handleMediaIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleMediaIntent(intent)
+    }
+
+    /** "Share" or "Open with" a video, song or photo. */
+    private fun handleMediaIntent(intent: Intent?) {
+        val uri: Uri? = when (intent?.action) {
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            Intent.ACTION_VIEW -> intent.data
+            else -> null
+        }
+        if (uri != null) {
+            onMediaPicked(uri, fromPicker = false, typeHint = intent?.type)
+            // Handled: a configuration change must not play it again.
+            intent?.action = Intent.ACTION_MAIN
+        }
+    }
+
+    private fun onMediaPicked(uri: Uri, fromPicker: Boolean, typeHint: String? = null) {
+        localMediaError = null
+        if (fromPicker) {
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        val media = MediaCastController.describe(this, uri, typeHint)
+        val renderer = currentRenderer()
+        // Chosen from the app with a player already shown: play there right away.
+        if (fromPicker && renderer != null && renderer.playsKindOf(media.mime)) {
+            playOn(media, renderer)
+        } else {
+            pendingMedia = media
+            maybePlayPending(MediaCastController.renderers.value)
+        }
+    }
+
+    private fun onSubtitlePicked(uri: Uri) {
+        val sub = MediaCastController.describe(this, uri)
+        val mime = runCatching { CorpetiNative.nativeMimeForName(sub.name) }.getOrDefault("")
+        if (!mime.startsWith("text/") && mime != "smi/caption") {
+            localMediaError = "${sub.name} is not a subtitle file (.srt, .vtt, .ass, .ssa, .smi)"
+            return
+        }
+        localMediaError = null
+        MediaCastController.changeSubtitle(this, sub)
+    }
+
+    /** Plays a shared file by itself only when exactly one player can play it. */
+    private fun maybePlayPending(renderers: List<MediaRenderer>) {
+        val media = pendingMedia ?: return
+        val capable = renderers.filter { it.playsKindOf(media.mime) }
+        val chosen = renderers.firstOrNull { it.id == selectedRendererId }
+        val target = when {
+            chosen != null -> null // the user picks: they press Play
+            capable.size == 1 -> capable[0]
+            else -> null
+        }
+        if (target != null) playOn(media, target)
+    }
+
+    private fun currentRenderer(): MediaRenderer? = defaultRenderer(
+        MediaCastController.renderers.value,
+        discovery.devices.value.firstOrNull { it.id == selectedDeviceId }?.ip,
+    )
+
+    /** The player chosen in "Play on"; else the TV selected for screen casting; else the first that plays video. */
+    private fun defaultRenderer(renderers: List<MediaRenderer>, selectedTvIp: String?): MediaRenderer? =
+        renderers.firstOrNull { it.id == selectedRendererId }
+            ?: renderers.firstOrNull { it.ip == selectedTvIp }
+            ?: renderers.firstOrNull { it.playsVideo }
+            ?: renderers.firstOrNull()
+
+    private fun playOn(media: PickedMedia, renderer: MediaRenderer) {
+        pendingMedia = null
+        localMediaError = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        MediaCastController.play(this, media, renderer)
     }
 
     override fun onResume() {

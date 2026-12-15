@@ -93,6 +93,8 @@ fun CastScreen(
     onDisconnect: () -> Unit,
     onDismissError: () -> Unit,
     onUpdateSettings: (CastSettings) -> Unit,
+    mediaState: MediaUiState = MediaUiState(),
+    mediaActions: MediaActions = MediaActions(),
 ) {
     var showSettingsSheet by remember { mutableStateOf(false) }
 
@@ -199,8 +201,14 @@ fun CastScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp),
         ) {
+            mediaState.playback?.let { pb ->
+                NowPlayingCard(pb, mediaActions)
+                Spacer(Modifier.height(16.dp))
+            }
+
             // Active status card (only shown when connecting, streaming, or error)
             when (castState) {
                 is CastUiState.Idle -> Unit
@@ -275,9 +283,7 @@ fun CastScreen(
 
             // Discovered TVs card
             Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
+                modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -313,8 +319,8 @@ fun CastScreen(
                         }
                     }
                 } else {
-                    LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                        itemsIndexed(devices, key = { _, tv -> tv.id }) { index, tv ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        devices.forEachIndexed { index, tv ->
                             val isSelected = selectedTv?.id == tv.id
                             DeviceRow(
                                 tv = tv,
@@ -331,6 +337,10 @@ fun CastScreen(
                     }
                 }
             }
+
+            Spacer(Modifier.height(20.dp))
+            PlayFileSection(mediaState, mediaActions, scanning)
+            Spacer(Modifier.height(16.dp))
         }
     }
 

@@ -8,6 +8,7 @@ import android.os.Build
 import android.util.Log
 import dev.corpeti.cast.nativebridge.CorpetiNative
 import dev.corpeti.cast.nativebridge.DiscoveredTv
+import dev.corpeti.cast.service.MediaCastController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +68,8 @@ class TvDiscoveryManager(
         startNsdDiscovery()
 
         scanJob = scope.launch(Dispatchers.IO) {
+            // Media players (DLNA/UPnP) for playing files, searched while the multicast lock is held.
+            val mediaScan = launch { MediaCastController.scanRenderersBlocking(timeoutMs = 3000) }
             // Run Rust mDNS fallback in parallel (handles routers where Android NsdManager misses records).
             runCatching {
                 val rustFound = CorpetiNative.scanMice(timeoutMs = 2800)
@@ -78,6 +81,7 @@ class TvDiscoveryManager(
             }
 
             delay(durationMs.coerceAtLeast(1500L))
+            mediaScan.join()
             stopNsdDiscovery()
             releaseMulticastLock()
             _scanning.value = false
