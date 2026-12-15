@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -70,6 +70,13 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Tue Dec 15 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.0-1
+- Full Chromecast support (Default Media Receiver file playback + ultra-low-latency Cast Streaming screen & Opus audio casting on Linux and Android)
+- Native 2-step symbolic mode picker (Extend / Mirror / Single App) in both GNOME Quick Settings and the GTK4 GUI
+- Native GNOME live-thumbnail Single-App window picker via Mutter RecordWindow (picks window before connecting to TV)
+- Android 15/16 16 KB ELF page alignment and unified 20 ms / 18 Mbps defaults
+- Fix stretch mode (Keep Aspect Ratio off) by enforcing square pixel-aspect-ratio=1/1, and fix dismissing persistent GUI error banners
+
 * Tue Dec 15 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.4.0-1
 - Play videos, music and photos on TVs and speakers (DLNA/UPnP) from the app, Files, the GNOME tile, the CLI and Android
 - External subtitle files are sent along; the tracks inside a file are listed and chosen with the TV remote
