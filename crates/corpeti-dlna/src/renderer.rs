@@ -202,22 +202,23 @@ pub fn sink_mimes(sink: &str) -> Vec<String> {
     out
 }
 
-/// Drops the IP prefix and device-id suffix some renderers put in their name
-/// (`192.168.0.198 - Sonos Arc - RINCON_38420BEF20BE01400` -> `Sonos Arc`).
-fn display_name(raw: &str, ip: IpAddr) -> String {
-    let mut name = raw.trim();
-    if let Some(rest) = name.strip_prefix(&format!("{ip} - ")) {
-        name = rest;
+/// Drops " - "-separated parts of a name that are only the device's own IP address or
+/// UDN (`192.168.0.198 - Sonos Arc - RINCON_38420BEF20BE01400` -> `Sonos Arc`). Every
+/// other part is kept, so ordinary names are never shortened.
+fn display_name(raw: &str, ip: IpAddr, udn: &str) -> String {
+    let udn = udn.trim_start_matches("uuid:");
+    let ip = ip.to_string();
+    let parts: Vec<&str> = raw.split(" - ").map(str::trim).collect();
+    let kept: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|p| *p != ip && !p.eq_ignore_ascii_case(udn))
+        .collect();
+    if kept.is_empty() {
+        raw.trim().to_string()
+    } else {
+        kept.join(" - ")
     }
-    if let Some((head, tail)) = name.rsplit_once(" - ")
-        && tail.len() >= 12
-        && tail
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    {
-        name = head;
-    }
-    name.to_string()
 }
 
 type ServiceRef = (String, String);
@@ -263,7 +264,7 @@ pub fn parse_description(
     let cm = find(CONNECTION_MANAGER);
     let udn = xml::text(body, "UDN").unwrap_or_else(|| location.to_string());
     let name = xml::text(body, "friendlyName")
-        .map(|n| display_name(&n, ip))
+        .map(|n| display_name(&n, ip, &udn))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| format!("Media renderer ({ip})"));
     Ok(Some((
@@ -561,9 +562,17 @@ mod tests {
             cm.unwrap().1,
             "http://192.168.0.198:1400/MediaRenderer/ConnectionManager/Control"
         );
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        for keep in [
+            "Living Room - SAMSUNG_TV_2020",
+            "Living Room TV - 2nd",
+            "10.0.0.1",
+        ] {
+            assert_eq!(display_name(keep, ip, "uuid:1234"), keep);
+        }
         assert_eq!(
-            display_name("Living Room TV - 2nd", "10.0.0.1".parse().unwrap()),
-            "Living Room TV - 2nd"
+            display_name("10.0.0.1 - Kitchen - ABCD", ip, "uuid:abcd"),
+            "Kitchen"
         );
     }
 
