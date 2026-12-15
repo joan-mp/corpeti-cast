@@ -400,6 +400,9 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         # 6. Play a File: the TV fetches and plays it itself (DLNA), at full quality
         box.append(self._build_play_group())
 
+        # 7. Boost a Stream: lock another app's Chromecast cast to its best quality
+        box.append(self._build_boost_group())
+
         toolbar.set_content(scroll)
         return Adw.NavigationPage(child=toolbar, title="Corpeti Cast", tag="main")
 
@@ -517,7 +520,22 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self.choose_file_row.connect("activated", lambda _r: self.choose_file())
         self.choose_file_row.set_sensitive(False)
         self.play_group.add(self.choose_file_row)
+
         return self.play_group
+
+    def _build_boost_group(self) -> Gtk.Widget:
+        # Rows appear only for streams a boost would improve (see _schedule_boostable_poll).
+        self.boost_group = Adw.PreferencesGroup(
+            title="Boost a Stream",
+            description="Plays what another app (3Cat, live TV…) is casting to a Chromecast "
+            "at the best quality the stream offers.",
+        )
+        self.boost_group.set_visible(False)
+        self.boostable: list[dict] = []
+        self._boost_rows: list[Adw.ActionRow] = []
+        self._boostable_busy = False
+        self._boosting_id: str | None = None
+        return self.boost_group
 
     # ── Play a File (DLNA) ──────────────────────────────────────────────────
 
@@ -606,6 +624,88 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             self.renderer_row.set_sensitive(True)
             self.choose_file_row.set_sensitive(True)
         self._syncing_renderers = False
+        self._refresh_boost_row()
+
+    def _refresh_boost_row(self) -> None:
+        if not any(r.get("protocol") == "chromecast" for r in self.renderers):
+            self.boostable = []
+        self._render_boost_rows()
+
+    def _schedule_boostable_poll(self) -> None:
+        """Asks the daemon which Chromecasts another app is casting a boostable stream to."""
+        if self._boostable_busy or not self.get_visible():
+            return
+        if not any(r.get("protocol") == "chromecast" for r in self.renderers):
+            return
+        self._boostable_busy = True
+
+        def worker():
+            resp = self.daemon.request({"cmd": "list_boostable"}, timeout=15.0)
+            GLib.idle_add(self._apply_boostable, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_boostable(self, resp: dict | None) -> bool:
+        self._boostable_busy = False
+        if isinstance(resp, dict) and resp.get("status") == "boostable":
+            streams = [s for s in resp.get("streams") or [] if s.get("renderer_id") != self._boosting_id]
+            if streams != self.boostable:
+                self.boostable = streams
+                self._render_boost_rows()
+        return False
+
+    def _render_boost_rows(self) -> None:
+        for row in self._boost_rows:
+            self.boost_group.remove(row)
+        self._boost_rows = []
+        for st in self.boostable:
+            rid = st.get("renderer_id")
+            name = st.get("renderer_name") or "Chromecast"
+            row = Adw.ActionRow(title=GLib.markup_escape_text(f"Boost {name} stream"))
+            details = [
+                st.get("title"),
+                f"now {st['current_resolution']}" if st.get("current_resolution") else None,
+                f"best {st.get('best_resolution')}",
+            ]
+            row.set_subtitle(GLib.markup_escape_text(" · ".join(d for d in details if d)))
+            row.add_prefix(Gtk.Image.new_from_icon_name("video-display-symbolic"))
+            busy = self._boosting_id == rid
+            btn = Gtk.Button(label="Boosting…" if busy else "Boost")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.set_sensitive(self._boosting_id is None)
+            btn.connect("clicked", lambda _b, r=rid: self._boost_chromecast(r))
+            row.add_suffix(btn)
+            self.boost_group.add(row)
+            self._boost_rows.append(row)
+        self.boost_group.set_visible(bool(self._boost_rows))
+
+    def _boost_chromecast(self, renderer_id: str | None) -> None:
+        self._clear_error()
+        self._boosting_id = renderer_id
+        self._render_boost_rows()
+
+        def worker():
+            self.daemon.ensure_running()
+            resp = self.daemon.request(
+                {"cmd": "boost_cast", "renderer": renderer_id},
+                timeout=40.0,
+            )
+            GLib.idle_add(self._on_boost_done, renderer_id, resp)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_boost_done(self, renderer_id: str | None, resp: dict | None) -> bool:
+        self._boosting_id = None
+        if isinstance(resp, dict) and resp.get("status") == "ok":
+            # Boosted: its button goes away (the next check would drop it too).
+            self.boostable = [s for s in self.boostable if s.get("renderer_id") != renderer_id]
+            self._schedule_media_poll()
+        elif isinstance(resp, dict) and resp.get("status") == "error":
+            self._show_error(resp.get("message", "Could not boost Chromecast stream"))
+        else:
+            self._show_error("Could not reach corpeti-castd daemon.")
+        self._render_boost_rows()
+        return False
 
     def _on_renderer_selected(self, row: Adw.ComboRow, _pspec) -> None:
         if self._syncing_renderers or not self.renderers:
@@ -614,6 +714,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         if 0 <= idx < len(self.renderers):
             self.selected_renderer_id = self.renderers[idx].get("id")
             self.choose_file_row.set_subtitle(GLib.markup_escape_text(self._renderer_summary(self.renderers[idx])))
+            self._refresh_boost_row()
 
     def choose_file(self) -> None:
         if hasattr(Gtk, "FileDialog"):
@@ -1198,6 +1299,8 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         self._media_poll_tick += 1
         if self._media_poll_tick % 2 == 0:
             self._schedule_media_poll()
+        if self._media_poll_tick % 12 == 1:  # every 6 s
+            self._schedule_boostable_poll()
         if self._poll_busy:
             return True
         self._poll_busy = True
