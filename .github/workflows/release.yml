@@ -9,8 +9,85 @@ permissions:
   contents: write
 
 jobs:
+  build-android-apk:
+    name: Build & Sign Android APK (arm64-v8a + x86_64)
+    runs-on: ubuntu-24.04
+    env:
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the app version matches the tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "versionName = \"${VERSION}\"" android/app/build.gradle.kts || {
+            echo "::error::android/app/build.gradle.kts versionName is not ${VERSION}; bump it before tagging"
+            exit 1
+          }
+
+      - name: Skip without a signing keystore
+        if: env.HAS_KEYSTORE != 'true'
+        run: |
+          echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set: the release is published without an APK. A runner-generated key could not update existing installs."
+
+      - name: Set up JDK 21
+        if: env.HAS_KEYSTORE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK
+        if: env.HAS_KEYSTORE == 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Install Rust toolchain & Android targets
+        if: env.HAS_KEYSTORE == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry & build
+        if: env.HAS_KEYSTORE == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-compile Rust JNI libraries
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: ./scripts/build-android-rust.sh arm64-v8a x86_64
+
+      - name: Build signed release APK
+        if: env.HAS_KEYSTORE == 'true'
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CORPETI_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CORPETI_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CORPETI_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export CORPETI_KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 -d > "${CORPETI_KEYSTORE_FILE}"
+          ./gradlew assembleRelease
+          rm -f "${CORPETI_KEYSTORE_FILE}"
+          APK=app/build/outputs/apk/release/app-release.apk
+          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs "${APK}"
+          mkdir -p ../dist
+          cp "${APK}" "../dist/corpeti-cast-${GITHUB_REF_NAME#v}-android.apk"
+
+      - name: Upload APK for the release job
+        if: env.HAS_KEYSTORE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*.apk
+          if-no-files-found: error
+
   build-release:
     name: Build & Package Linux Release (x86_64)
+    needs: build-android-apk
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -59,9 +136,21 @@ jobs:
           # 4. extensions.gnome.org (EGO) zip bundle
           ./scripts/package-gnome-extension.sh dist
 
-          # 5. Checksums
+          # 5. Checksums (the Android APK is added by the next steps when it was built)
           (cd dist && sha256sum *.tar.gz *.deb *.rpm *.zip > SHA256SUMS.txt)
           ls -lh dist/
+
+      - name: Download Android APK
+        id: apk
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: dist
+
+      - name: Add the APK checksum
+        if: steps.apk.outcome == 'success'
+        run: (cd dist && sha256sum *.apk >> SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -72,4 +161,5 @@ jobs:
             dist/*.deb
             dist/*.rpm
             dist/*.zip
+            dist/*.apk
             dist/SHA256SUMS.txt
