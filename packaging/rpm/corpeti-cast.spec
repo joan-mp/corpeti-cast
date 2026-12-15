@@ -49,6 +49,8 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/metadata.json 
     %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/metadata.json
 install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js \
     %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/extension.js
+install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css \
+    %{buildroot}%{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/stylesheet.css
 
 %post
 %systemd_user_post corpeti-castd.service

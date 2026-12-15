@@ -30,6 +30,7 @@ systemctl --user restart corpeti-castd.service
 if command -v gnome-shell >/dev/null 2>&1; then
     install -m 644 "${BUNDLE_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/metadata.json" "${EXT_DIR}/metadata.json"
     install -m 644 "${BUNDLE_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/extension.js" "${EXT_DIR}/extension.js"
+    install -m 644 "${BUNDLE_DIR}/packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css" "${EXT_DIR}/stylesheet.css"
     if command -v gnome-extensions >/dev/null 2>&1; then
         gnome-extensions enable corpeti-cast@corpeti.dev || true
     fi

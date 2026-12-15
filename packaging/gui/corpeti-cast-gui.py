@@ -68,7 +68,86 @@ headerbar windowcontrols.start image.icon {
     min-width: 24px;
     min-height: 24px;
 }
+.mode-picker-card {
+    border-radius: 16px;
+    padding: 16px 14px 18px 14px;
+    background-color: alpha(currentColor, 0.05);
+    border: 2px solid alpha(currentColor, 0.11);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.mode-picker-card:hover {
+    background-color: alpha(@accent_bg_color, 0.14);
+    border-color: alpha(@accent_bg_color, 0.70);
+}
+.mode-picker-card:focus {
+    background-color: alpha(@accent_bg_color, 0.18);
+    border-color: @accent_bg_color;
+}
+.mode-picker-card:active {
+    background-color: alpha(@accent_bg_color, 0.28);
+    border-color: @accent_bg_color;
+}
+.mode-picker-title {
+    font-size: 1.05em;
+    font-weight: 700;
+}
+.mode-picker-subtitle {
+    font-size: 0.88em;
+    opacity: 0.72;
+}
 """
+
+
+def build_mode_svg_texture(mode: str) -> Gdk.Texture:
+    """Renders crisp 2x HiDPI symbolic mode artwork matching the GNOME Shell picker."""
+    dark = Adw.StyleManager.get_default().get_dark()
+    fg = "#ffffff" if dark else "#1e1e1e"
+    if mode == "extend":
+        body = f"""
+        <rect x="14" y="22" width="58" height="42" rx="7" fill="{fg}" fill-opacity="0.06"
+              stroke="{fg}" stroke-opacity="0.56" stroke-width="3.2"/>
+        <line x1="33" y1="72" x2="53" y2="72" stroke="{fg}" stroke-opacity="0.56"
+              stroke-width="3.2" stroke-linecap="round"/>
+        <text x="43" y="49.5" text-anchor="middle" font-family="Sans" font-weight="700"
+              font-size="18" fill="{fg}" fill-opacity="0.65">1</text>
+        <rect x="84" y="18" width="62" height="46" rx="7" fill="{fg}" fill-opacity="0.12"
+              stroke="{fg}" stroke-opacity="0.94" stroke-width="3.2"/>
+        <line x1="104" y1="72" x2="126" y2="72" stroke="{fg}" stroke-opacity="0.94"
+              stroke-width="3.2" stroke-linecap="round"/>
+        <text x="115" y="47.5" text-anchor="middle" font-family="Sans" font-weight="700"
+              font-size="19" fill="{fg}" fill-opacity="0.96">2</text>
+        """
+    elif mode == "mirror":
+        body = f"""
+        <defs>
+          <mask id="cut">
+            <rect x="0" y="0" width="160" height="96" fill="white"/>
+            <rect x="54.4" y="26.4" width="71.2" height="51.2" rx="9" fill="black"/>
+          </mask>
+        </defs>
+        <rect x="34" y="14" width="68" height="48" rx="8" fill="{fg}" fill-opacity="0.06"
+              stroke="{fg}" stroke-opacity="0.48" stroke-width="3.2" mask="url(#cut)"/>
+        <rect x="56" y="28" width="68" height="48" rx="8" fill="{fg}" fill-opacity="0.12"
+              stroke="{fg}" stroke-opacity="0.94" stroke-width="3.2"/>
+        <line x1="81" y1="47.5" x2="99" y2="47.5" stroke="{fg}" stroke-opacity="0.92"
+              stroke-width="3.4" stroke-linecap="round"/>
+        <line x1="81" y1="56.5" x2="99" y2="56.5" stroke="{fg}" stroke-opacity="0.92"
+              stroke-width="3.4" stroke-linecap="round"/>
+        """
+    else:
+        body = f"""
+        <rect x="38" y="16" width="84" height="62" rx="9" fill="{fg}" fill-opacity="0.10"
+              stroke="{fg}" stroke-opacity="0.94" stroke-width="3.2"/>
+        <line x1="39.5" y1="32" x2="120.5" y2="32" stroke="{fg}" stroke-opacity="0.85"
+              stroke-width="2.6" stroke-linecap="round"/>
+        <circle cx="112" cy="24" r="2.4" fill="{fg}" fill-opacity="0.90"/>
+        <rect x="52" y="43" width="56" height="23" rx="4" fill="{fg}" fill-opacity="0.22"/>
+        """
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="192" '
+        f'viewBox="0 0 160 96">{body}</svg>'
+    ).encode("utf-8")
+    return Gdk.Texture.new_from_bytes(GLib.Bytes.new(svg))
 
 
 def default_socket_path() -> str:
@@ -305,6 +384,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             self.mode_buttons[key] = btn
 
         self.mode_group.add(seg_box)
+        self.mode_group.set_visible(False)
         box.append(self.mode_group)
 
         # 5. Primary Connect CTA
@@ -1281,10 +1361,10 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         streaming = self._is_streaming()
         connecting = self._is_connecting()
 
-        # Mode group title
-        self.mode_group.set_title(
-            "Display Mode · switches live" if streaming else "Display Mode"
-        )
+        # Display Mode switcher only appears while streaming (live mid-cast swaps);
+        # before connecting, clicking Connect opens the 3-card mode chooser step.
+        self.mode_group.set_visible(streaming)
+        self.mode_group.set_title("Display Mode · switches live")
         self.res_row.set_subtitle("Applies on next connection" if streaming else "")
         self.freeze_row.set_visible(streaming)
         self.blank_row.set_visible(streaming)
@@ -1515,7 +1595,98 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
         sel = next((d for d in self.devices if d.get("id") == self.selected_device_id), None)
         if sel is None:
             return
-        self._start_connect(sel)
+        self._open_mode_picker(sel)
+
+    def _open_mode_picker(self, device: dict) -> None:
+        """Second step: 3 horizontal symbolic cards (Extend / Mirror / Single App)."""
+        dev_name = device.get("name") or device.get("ip") or "Display"
+        dlg = Adw.Window(
+            transient_for=self,
+            modal=True,
+            resizable=False,
+            title=f"Cast to {dev_name}",
+        )
+        dlg.set_default_size(680, 290)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect(
+            "key-pressed",
+            lambda _c, keyval, _kc, _st: (dlg.close(), True)[1]
+            if keyval == Gdk.KEY_Escape
+            else False,
+        )
+        dlg.add_controller(key_ctrl)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_end_title_buttons(True)
+        header.set_title_widget(
+            Adw.WindowTitle(
+                title=f"Cast to {dev_name}",
+                subtitle="Choose how to display your screen",
+            )
+        )
+        toolbar.add_top_bar(header)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        outer.set_margin_top(14)
+        outer.set_margin_bottom(18)
+        outer.set_margin_start(18)
+        outer.set_margin_end(18)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        row.set_homogeneous(True)
+        row.set_hexpand(True)
+
+        options = [
+            ("extend", "Extend", "Second display"),
+            ("mirror", "Mirror", "Same screen"),
+            ("present_window", "Single App", "Share one window"),
+        ]
+        for mode_key, title, subtitle in options:
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            inner.set_halign(Gtk.Align.CENTER)
+
+            pic = Gtk.Picture.new_for_paintable(build_mode_svg_texture(mode_key))
+            pic.set_size_request(160, 96)
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_can_shrink(True)
+            inner.append(pic)
+
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.add_css_class("mode-picker-title")
+            inner.append(t_lbl)
+
+            s_lbl = Gtk.Label(label=subtitle)
+            s_lbl.add_css_class("mode-picker-subtitle")
+            inner.append(s_lbl)
+
+            card = Gtk.Button(child=inner)
+            card.add_css_class("flat")
+            card.add_css_class("mode-picker-card")
+            card.set_hexpand(True)
+            card.connect(
+                "clicked",
+                lambda _b, m=mode_key: (
+                    dlg.close(),
+                    self._set_mode_ui(m),
+                    self._start_connect(device),
+                ),
+            )
+            row.append(card)
+
+        outer.append(row)
+
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("pill")
+        cancel_btn.set_halign(Gtk.Align.CENTER)
+        cancel_btn.set_size_request(120, -1)
+        cancel_btn.connect("clicked", lambda _b: dlg.close())
+        outer.append(cancel_btn)
+
+        toolbar.set_content(outer)
+        dlg.set_content(toolbar)
+        dlg.present()
 
     def _connect_direct_ip(self) -> None:
         raw = self.ip_entry_row.get_text().strip()
@@ -1557,7 +1728,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             "last_seen_unix_ms": int(time.time() * 1000),
         }
         self.nav_view.pop()
-        self._start_connect(dev)
+        self._open_mode_picker(dev)
 
     def _start_connect(self, device: dict) -> None:
         self._clear_error()
