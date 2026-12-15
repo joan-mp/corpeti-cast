@@ -20,6 +20,19 @@ android {
         }
     }
 
+    // CI release signing: set by the Release workflow from repository secrets.
+    val releaseKeystore = System.getenv("CORPETI_KEYSTORE_FILE")?.let { file(it) }?.takeIf { it.isFile }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("CORPETI_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("CORPETI_KEY_ALIAS")
+                keyPassword = System.getenv("CORPETI_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -28,9 +41,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release with debug key only if no release keystore is configured,
-            // so sideloaded CI/local APKs install directly on devices.
-            signingConfig = signingConfigs.getByName("debug")
+            // Sign with the release keystore when CORPETI_KEYSTORE_FILE is set, otherwise with
+            // the local debug key, so sideloaded local APKs install directly on devices.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 
