@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.5.2
+Version:        0.5.3
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -70,6 +70,10 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Wed Dec 16 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.3-1
+- Keep the cast alive when switching from Mirror to Extend loses the old capture early
+- Release: Android APK built, signed and attached to the GitHub release
+
 * Tue Dec 15 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.2-1
 - Boost a Chromecast stream another app is casting (3Cat, live TV...) to its best HLS quality, including custom receivers such as Bitmovin; CLI, GUI and Android, shown only when a stream can be boosted
 
