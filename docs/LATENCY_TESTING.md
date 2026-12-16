@@ -73,3 +73,40 @@ These are outside the caster's control. Some may not exist on the Screen Share i
 - Picture mode: **Game** (or Game Optimizer / Instant Game Response, if offered for this input).
 - TruMotion, noise reduction, and other motion/picture processing: off.
 - Wired Ethernet for the TV, or the laptop on 5 GHz close to the router: MS-MICE streams travel through the router.
+
+## Android
+
+Every fifth second the cast service logs a Stats line:
+
+```
+adb logcat -s CastService | grep -o 'enc=[^ ]*'
+```
+
+`enc=avg/max` runs from a frame's presentation time (the EGL pacer's tick) to
+its encoded buffer leaving MediaCodec. It leaves out SurfaceFlinger's
+composition of the virtual display and RTP pacing (`pace=`).
+
+The encoder runs at the highest frame rate it reports for the stream's size
+(`KEY_OPERATING_RATE`), and vendor low-latency keys it declares are switched
+on. Results with 1080p60 to the LG OLED65GX6LA:
+
+| Device | Encoder | Before | After |
+|---|---|---|---|
+| AYN Odin 2 Portal (Snapdragon 8 Gen 2) | `c2.qti.avc.encoder` | 22 ms avg, 32–44 max | 9.5 ms avg, 12–30 max |
+| Pixel 10 Pro | `c2.google.avc.encoder` | not measured | 11.7 ms avg, 15–25 max |
+
+On the Snapdragon, `vendor.qti-ext-enc-low-latency.enable` alone gave 22 → 13 ms
+and an operating rate of 240 (its 1080p limit) 13 → 9.5 ms. Glass to glass in
+Mirror was 90–100 ms afterwards (Linux: 75–90 ms). An operating rate of
+`Short.MAX_VALUE` passes `configure()` and then fails once encoding starts.
+
+Debug builds (`assembleDebug`, installed as "Corpeti Cast Dev" next to the
+release app) log the encoder's vendor parameters and apply any
+`debug.corpeti.fmt.<MediaFormat key>` system property to the encoder format,
+so an experiment needs no rebuild:
+
+```bash
+adb shell setprop debug.corpeti.fmt.operating-rate 120   # then start a new cast
+adb shell setprop debug.corpeti.fmt.operating-rate "' '" # blank: back to default
+adb shell setprop debug.corpeti.nopacer 1                # bypass the EGL pacer
+```

@@ -72,6 +72,11 @@ class CastForegroundService : Service() {
         private const val NOTIF_ID = 1042
 
         const val ACTION_START = "dev.corpeti.cast.ACTION_START"
+
+        /** Vendor MediaFormat keys that turn on an encoder's own low-latency mode (value 1). */
+        private val VENDOR_LOW_LATENCY_KEYS = setOf(
+            "vendor.qti-ext-enc-low-latency.enable",
+        )
         const val ACTION_STOP = "dev.corpeti.cast.ACTION_STOP"
 
         const val EXTRA_RESULT_CODE = "result_code"
@@ -408,6 +413,21 @@ class CastForegroundService : Service() {
         }
         val caps = runCatching { codec.codecInfo.getCapabilitiesForType(mime) }.getOrNull()
         val encCaps = caps?.encoderCapabilities
+        // Run the encoder at the highest frame rate it reports for this size, not just the stream's:
+        // it clocks up and each frame leaves sooner (Snapdragon 8 Gen 2: 240 for 1080p, encode
+        // 13 -> 9.5 ms). Only a reported value is safe: QTI accepts Short.MAX_VALUE in configure()
+        // and then fails once encoding starts, where the tier fallback below cannot catch it.
+        val operatingRate = runCatching {
+            caps?.videoCapabilities?.getSupportedFrameRatesFor(width, height)?.upper?.toInt()
+        }.getOrNull()?.coerceIn(fps, fps * 4) ?: fps
+        // Vendor low-latency switches this encoder declares, besides the standard KEY_LOW_LATENCY.
+        // Qualcomm's holds about one frame without it (Snapdragon 8 Gen 2: encode 22 -> 13 ms).
+        val vendorLowLatency = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { codec.supportedVendorParameters }.getOrDefault(emptyList())
+                .filter { it in VENDOR_LOW_LATENCY_KEYS }
+        } else {
+            emptyList()
+        }
 
         fun buildFormat(tier: Int): MediaFormat {
             return MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -453,7 +473,8 @@ class CastForegroundService : Service() {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
-                    setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
+                    vendorLowLatency.forEach { setInteger(it, 1) }
                     if (!useHevc) {
                         // Match RTSP M4's negotiated H.264 High Profile L4.2 on hardware encoders
                         // (identical to Linux VA-API; CABAC + 8x8 gives ~25% sharper video at the
@@ -503,7 +524,7 @@ class CastForegroundService : Service() {
             codec.release()
             throw lastErr ?: IllegalStateException("Failed to configure $mime encoder")
         }
-        Log.i(TAG, "Configured ${codec.name} at tier=$configuredTier bitrate=${bitrateBps / 1_000_000}Mbps ${width}x${height}@${fps}Hz")
+        Log.i(TAG, "Configured ${codec.name} at tier=$configuredTier bitrate=${bitrateBps / 1_000_000}Mbps ${width}x${height}@${fps}Hz operatingRate=$operatingRate vendorLowLatency=$vendorLowLatency")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 codec.supportedVendorParameters.sorted().chunked(12).forEach { part ->
