@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.5.3
+Version:        0.5.4
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -70,6 +70,9 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Wed Dec 16 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.4-1
+- Android: run the hardware encoder at its reported top rate and in its vendor low-latency mode (Snapdragon 8 Gen 2: encode 22 -> 9.5 ms per frame)
+
 * Wed Dec 16 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.3-1
 - Keep the cast alive when switching from Mirror to Extend loses the old capture early
 - Release: Android APK built, signed and attached to the GitHub release
