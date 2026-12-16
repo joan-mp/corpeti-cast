@@ -34,6 +34,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Installs next to the release app (whose key differs) instead of replacing it.
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

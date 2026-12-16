@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface CastUiState {
     data object Idle : CastUiState
@@ -116,6 +117,13 @@ class CastForegroundService : Service() {
     private var workerThread: Thread? = null
     private var audioThread: Thread? = null
     private var statsThread: Thread? = null
+
+    // Encode latency: from the frame's presentation time (the EGL pacer's tick, or SurfaceFlinger's
+    // timestamp without the pacer; both System.nanoTime) to the moment its encoded buffer is
+    // dequeued. Android's counterpart of the Linux daemon's cap->send, minus RTP pacing.
+    private val encLatSumUs = AtomicLong(0)
+    private val encLatCount = AtomicLong(0)
+    private val encLatMaxUs = AtomicLong(0)
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -333,7 +341,10 @@ class CastForegroundService : Service() {
                 // Bridge VirtualDisplay (1-120 Hz LTPO) to MediaCodec via a zero-copy OpenGL ES 2.0
                 // exact CFR pacer so TV decoders receive rock-solid 60/30 Hz cadence with zero 120 Hz
                 // bursts or 100 ms stalls. Falls back seamlessly to direct Surface if EGL is unavailable.
-                val vdSurface = runCatching {
+                val vdSurface = if (debugProp("debug.corpeti.nopacer") == "1") {
+                    Log.i(TAG, "Debug: EGL CFR pacer bypassed")
+                    surface
+                } else runCatching {
                     val pacer = EglSurfacePacer(surface, neg.width, neg.height, neg.fps)
                     val s = pacer.start()
                     eglPacer = pacer
@@ -461,6 +472,15 @@ class CastForegroundService : Service() {
                         )
                     }
                 }
+                if (tier == 0) debugFormatOverrides().forEach { (key, value) ->
+                    when {
+                        value.contains('.') -> value.toFloatOrNull()?.let { setFloat(key, it) }
+                        else -> value.toLongOrNull()?.let {
+                            if (it in Int.MIN_VALUE..Int.MAX_VALUE) setInteger(key, it.toInt()) else setLong(key, it)
+                        }
+                    }
+                    Log.i(TAG, "Debug encoder override: $key=$value")
+                }
             }
         }
 
@@ -484,9 +504,41 @@ class CastForegroundService : Service() {
             throw lastErr ?: IllegalStateException("Failed to configure $mime encoder")
         }
         Log.i(TAG, "Configured ${codec.name} at tier=$configuredTier bitrate=${bitrateBps / 1_000_000}Mbps ${width}x${height}@${fps}Hz")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                codec.supportedVendorParameters.sorted().chunked(12).forEach { part ->
+                    Log.i(TAG, "Encoder ${codec.name} vendor parameters: ${part.joinToString()}")
+                }
+            }
+        }
         val surface = codec.createInputSurface()
         codec.start()
         return codec to surface
+    }
+
+    /**
+     * Debug builds only: every `debug.corpeti.fmt.<MediaFormat key>` system property is applied to
+     * the encoder format, so encoder experiments need `adb shell setprop` and a new cast instead
+     * of a rebuild. Setting the property to a blank value (" ") turns it off again.
+     */
+    private fun debugProp(name: String): String? {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
+        return runCatching {
+            Runtime.getRuntime().exec(arrayOf("getprop", name)).inputStream.bufferedReader().readText().trim()
+        }.getOrNull()?.ifBlank { null }
+    }
+
+    private fun debugFormatOverrides(): List<Pair<String, String>> {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return emptyList()
+        val prefix = "debug.corpeti.fmt."
+        val line = Regex("^\\[(.+?)\\]: \\[(.*)\\]$")
+        return runCatching {
+            Runtime.getRuntime().exec(arrayOf("getprop")).inputStream.bufferedReader().readLines()
+                .mapNotNull { l ->
+                    val (name, value) = line.find(l)?.destructured ?: return@mapNotNull null
+                    if (name.startsWith(prefix) && value.isNotBlank()) name.removePrefix(prefix) to value.trim() else null
+                }
+        }.getOrDefault(emptyList())
     }
 
     private fun drainEncoderLoop(codec: MediaCodec, handle: Long) {
@@ -525,6 +577,14 @@ class CastForegroundService : Service() {
                     if (outBuf != null && bufferInfo.size > 0) {
                         val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                        if (!isConfig) {
+                            val latUs = System.nanoTime() / 1000 - bufferInfo.presentationTimeUs
+                            if (latUs in 0..1_000_000) {
+                                encLatSumUs.addAndGet(latUs)
+                                encLatCount.incrementAndGet()
+                                encLatMaxUs.accumulateAndGet(latUs, ::maxOf)
+                            }
+                        }
                         if (isKey && m13RequestedAtMs > 0L) {
                             val recoveryMs = System.currentTimeMillis() - m13RequestedAtMs
                             m13RequestedAtMs = 0L
@@ -797,10 +857,14 @@ class CastForegroundService : Service() {
                 val st = CorpetiNative.getStats(handle)
                 tick++
                 if (tick % 5 == 0) {
+                    val encN = encLatCount.getAndSet(0)
+                    val encSum = encLatSumUs.getAndSet(0)
+                    val encMax = encLatMaxUs.getAndSet(0)
+                    val encAvgMs = if (encN > 0) encSum / encN / 1000.0 else 0.0
                     Log.i(
                         TAG,
                         String.format(
-                            "Stats t=%ds fps=%.1f video=%.1fMbps audio=%.0fkbps m13=%d aDrops=%d aJumps=%d pace=%dus",
+                            "Stats t=%ds fps=%.1f video=%.1fMbps audio=%.0fkbps m13=%d aDrops=%d aJumps=%d pace=%dus enc=%.1f/%.1fms",
                             tick,
                             st.fps,
                             st.videoBitrateKbps / 1000.0,
@@ -809,6 +873,8 @@ class CastForegroundService : Service() {
                             st.audioDrops,
                             st.audioJumps,
                             st.paceLatencyUs,
+                            encAvgMs,
+                            encMax / 1000.0,
                         ),
                     )
                 }
