@@ -164,6 +164,10 @@ pub async fn detect_wifi_p2p_interface() -> Option<(String, OwnedObjectPath)> {
     None
 }
 
+/// Peers are only reported once a sweep of all channels ends, 6-8 s on an MT7925. Stopping
+/// at the first TV instead would miss ours whenever a neighbour's is still listed.
+const P2P_MIN_SEARCH: Duration = Duration::from_secs(10);
+
 /// NetworkManager Wi-Fi Direct P2P Miracast discovery provider.
 pub struct WifiP2pDiscovery;
 
@@ -178,8 +182,9 @@ impl WifiP2pDiscovery {
             .await
             .context("create NM WifiP2P proxy")?;
 
-        // Trigger P2P peer discovery scan (timeout clamped 1..30s per NM spec)
-        let timeout_i32 = (duration.as_secs().clamp(2, 30)) as i32;
+        let duration = duration.max(P2P_MIN_SEARCH);
+        // NM stops the search itself after this; outlast ours (NM allows 1..600 s)
+        let timeout_i32 = duration.as_secs() as i32 + 2;
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("timeout", Value::from(timeout_i32));
         if let Err(e) = p2p.call::<_, _, ()>("StartFind", &(opts,)).await {
@@ -188,12 +193,19 @@ impl WifiP2pDiscovery {
 
         tokio::time::sleep(duration).await;
         let _ = p2p.call::<_, _, ()>("StopFind", &()).await;
+        let devices = Self::listed_sinks(&conn, &p2p).await;
 
+        info!("Wi-Fi P2P scan on {} found {} Miracast sink(s)", iface, devices.len());
+        Ok(devices)
+    }
+
+    /// Miracast sinks among the peers NetworkManager currently lists.
+    async fn listed_sinks(conn: &Connection, p2p: &Proxy<'_>) -> Vec<CastDevice> {
         let peer_paths: Vec<OwnedObjectPath> = p2p.get_property("Peers").await.unwrap_or_default();
         let mut devices = Vec::new();
 
         for peer_path in peer_paths {
-            let Ok(peer) = Proxy::new(&conn, NM_SERVICE, peer_path.as_str(), NM_PEER_IFACE).await else {
+            let Ok(peer) = Proxy::new(conn, NM_SERVICE, peer_path.as_str(), NM_PEER_IFACE).await else {
                 continue;
             };
             let name: String = peer.get_property("Name").await.unwrap_or_else(|_| "Wi-Fi Display".into());
@@ -238,9 +250,7 @@ impl WifiP2pDiscovery {
                 last_seen_unix_ms: chrono::Utc::now().timestamp_millis(),
             });
         }
-
-        info!("Wi-Fi P2P scan on {} found {} Miracast sink(s)", iface, devices.len());
-        Ok(devices)
+        devices
     }
 }
 

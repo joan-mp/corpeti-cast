@@ -1254,7 +1254,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             GLib.idle_add(self._apply_bootstrap, diag, mons, devs)
             # Kick off a fresh scan right after startup so TVs appear immediately
             GLib.idle_add(self._set_scanning, True)
-            scanned = self.daemon.request({"cmd": "start_scan", "duration_secs": 4}, timeout=10.0)
+            scanned = self.daemon.request({"cmd": "start_scan", "duration_secs": 4}, timeout=20.0)
             GLib.idle_add(self._apply_scan_result, scanned)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1343,7 +1343,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
 
         def worker():
             self.daemon.ensure_running()
-            resp = self.daemon.request({"cmd": "start_scan", "duration_secs": 4}, timeout=10.0)
+            resp = self.daemon.request({"cmd": "start_scan", "duration_secs": 4}, timeout=20.0)
             GLib.idle_add(self._apply_scan_result, resp)
 
         threading.Thread(target=worker, daemon=True).start()
