@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.5.4
+Version:        0.5.5
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -70,6 +70,9 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Tue Dec 22 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.5-1
+- Play media on TVs that answer Play only after loading the video (LG webOS)
+
 * Wed Dec 16 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.4-1
 - Android: run the hardware encoder at its reported top rate and in its vendor low-latency mode (Snapdragon 8 Gen 2: encode 22 -> 9.5 ms per frame)
 
