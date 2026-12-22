@@ -556,7 +556,7 @@ async fn run_cast_session(
         }
     };
 
-    let mut active_rtsp = rtsp_server
+    let negotiation = rtsp_server
         .accept_and_negotiate(
             req_w,
             req_h,
@@ -567,7 +567,16 @@ async fn run_cast_session(
             Duration::from_secs(20),
         )
         .await
-        .context("WFD RTSP M1–M7 negotiation failed")?;
+        .context("WFD RTSP M1–M7 negotiation failed");
+    let mut active_rtsp = match negotiation {
+        Ok(rtsp) => rtsp,
+        Err(e) => {
+            if let Some(p2p) = p2p_session {
+                p2p.disconnect().await;
+            }
+            return Err(e);
+        }
+    };
 
     // Align encoder AND virtual display with what RTSP M4 actually negotiated!
     if config.video.codec == VideoCodec::Hevc {

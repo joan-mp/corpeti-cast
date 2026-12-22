@@ -258,6 +258,47 @@ impl DiscoveryProvider for WifiP2pDiscovery {
     }
 }
 
+/// NetworkManager profile for a Wi-Fi Direct connection to the TV at `mac`.
+fn p2p_connection_settings(
+    name: &str,
+    mac: &str,
+    rtsp_port: u16,
+    wps_pin: Option<&str>,
+) -> HashMap<&'static str, HashMap<&'static str, Value<'static>>> {
+    let mut s_conn: HashMap<&str, Value<'_>> = HashMap::new();
+    s_conn.insert("id", Value::from(format!("corpeti-cast-{name}")));
+    s_conn.insert("uuid", Value::from(uuid::Uuid::new_v4().to_string()));
+    s_conn.insert("type", Value::from("wifi-p2p"));
+    s_conn.insert("autoconnect", Value::from(false));
+
+    let mut s_p2p: HashMap<&str, Value<'_>> = HashMap::new();
+    s_p2p.insert("peer", Value::from(mac.to_string()));
+    s_p2p.insert("wfd-ies", Value::from(build_wfd_source_ie(rtsp_port)));
+    if let Some(pin) = wps_pin {
+        s_p2p.insert("wps-method", Value::from(0x04u32)); // NM_SETTING_WIRELESS_SECURITY_WPS_METHOD_PIN
+        debug!("Using WPS PIN length {}", pin.len());
+    }
+
+    // The group owner hands out the addresses, and which side that is gets negotiated.
+    // "auto" follows it: NM shares its own subnet when we are the owner, and takes the
+    // TV's address when the TV is ("shared" would put us on a subnet the TV cannot reach).
+    let mut s_ip4: HashMap<&str, Value<'_>> = HashMap::new();
+    s_ip4.insert("method", Value::from("auto"));
+    // Internet traffic and DNS stay on the normal network.
+    s_ip4.insert("never-default", Value::from(true));
+    s_ip4.insert("ignore-auto-dns", Value::from(true));
+
+    let mut s_ip6: HashMap<&str, Value<'_>> = HashMap::new();
+    s_ip6.insert("method", Value::from("ignore"));
+
+    HashMap::from([
+        ("connection", s_conn),
+        ("wifi-p2p", s_p2p),
+        ("ipv4", s_ip4),
+        ("ipv6", s_ip6),
+    ])
+}
+
 /// Active Wi-Fi Direct P2P connection handle (deactivates cleanly on drop/disconnect).
 pub struct WifiP2pSession {
     active_conn_path: OwnedObjectPath,
@@ -284,34 +325,7 @@ impl WifiP2pSession {
         let conn = Connection::system().await.context("connect to system D-Bus")?;
         let nm = Proxy::new(&conn, NM_SERVICE, NM_PATH, NM_IFACE).await?;
 
-        let wfd_ie = build_wfd_source_ie(rtsp_port);
-        let conn_uuid = uuid::Uuid::new_v4().to_string();
-
-        let mut s_conn: HashMap<&str, Value<'_>> = HashMap::new();
-        s_conn.insert("id", Value::from(format!("corpeti-cast-{}", device.name)));
-        s_conn.insert("uuid", Value::from(conn_uuid.as_str()));
-        s_conn.insert("type", Value::from("wifi-p2p"));
-        s_conn.insert("autoconnect", Value::from(false));
-
-        let mut s_p2p: HashMap<&str, Value<'_>> = HashMap::new();
-        s_p2p.insert("peer", Value::from(mac));
-        s_p2p.insert("wfd-ies", Value::from(wfd_ie));
-        if let Some(pin) = wps_pin {
-            s_p2p.insert("wps-method", Value::from(0x04u32)); // NM_SETTING_WIRELESS_SECURITY_WPS_METHOD_PIN
-            debug!("Using WPS PIN length {}", pin.len());
-        }
-
-        let mut s_ip4: HashMap<&str, Value<'_>> = HashMap::new();
-        s_ip4.insert("method", Value::from("shared")); // GO provides DHCP to Sink; auto-negotiates if client
-
-        let mut s_ip6: HashMap<&str, Value<'_>> = HashMap::new();
-        s_ip6.insert("method", Value::from("ignore"));
-
-        let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
-        settings.insert("connection", s_conn);
-        settings.insert("wifi-p2p", s_p2p);
-        settings.insert("ipv4", s_ip4);
-        settings.insert("ipv6", s_ip6);
+        let settings = p2p_connection_settings(&device.name, mac, rtsp_port, wps_pin);
 
         let specific_obj = OwnedObjectPath::try_from(peer_path)?;
         let (_conn_path, active_path): (OwnedObjectPath, OwnedObjectPath) = nm
@@ -395,6 +409,22 @@ async fn read_active_conn_ipv4(conn: &Connection, active_proxy: &Proxy<'_>) -> O
                 }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_comes_from_whichever_side_owns_the_group() {
+        let s = p2p_connection_settings("TV", "22:28:BC:94:B5:76", 7236, None);
+        let ip4 = &s["ipv4"];
+        assert_eq!(ip4["method"], Value::from("auto"));
+        assert_eq!(ip4["never-default"], Value::from(true));
+        assert_eq!(ip4["ignore-auto-dns"], Value::from(true));
+        assert_eq!(s["wifi-p2p"]["peer"], Value::from("22:28:BC:94:B5:76"));
+        assert_eq!(s["connection"]["id"], Value::from("corpeti-cast-TV"));
+    }
 }
 } // mod nm_p2p
 
