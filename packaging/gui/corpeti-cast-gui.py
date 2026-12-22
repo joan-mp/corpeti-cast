@@ -1250,9 +1250,15 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
             self.daemon.ensure_running()
             diag = self.daemon.request({"cmd": "diagnostics"}, timeout=4.0)
             mons = self.daemon.request({"cmd": "list_monitors"}, timeout=4.0)
-            devs = self.daemon.request({"cmd": "list_devices"}, timeout=3.0)
-            GLib.idle_add(self._apply_bootstrap, diag, mons, devs)
-            # Kick off a fresh scan right after startup so TVs appear immediately
+            status = self.daemon.request({"cmd": "get_status"}, timeout=2.0)
+            state = (status.get("state") or {}).get("state") if isinstance(status, dict) else None
+            if state in ("streaming", "paused", "connecting_transport", "negotiating_rtsp"):
+                # Mid-cast: show the known TVs; a Wi-Fi Direct search would disturb the stream
+                devs = self.daemon.request({"cmd": "list_devices"}, timeout=3.0)
+                GLib.idle_add(self._apply_bootstrap, diag, mons, devs)
+                return
+            # Start from an empty list: TVs found in an earlier session may be gone by now
+            GLib.idle_add(self._apply_bootstrap, diag, mons, None)
             GLib.idle_add(self._set_scanning, True)
             scanned = self.daemon.request({"cmd": "start_scan", "duration_secs": 4}, timeout=20.0)
             GLib.idle_add(self._apply_scan_result, scanned)
