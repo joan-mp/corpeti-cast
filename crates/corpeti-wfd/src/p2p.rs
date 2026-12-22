@@ -167,6 +167,8 @@ pub async fn detect_wifi_p2p_interface() -> Option<(String, OwnedObjectPath)> {
 /// Peers are only reported once a sweep of all channels ends, 6-8 s on an MT7925. Stopping
 /// at the first TV instead would miss ours whenever a neighbour's is still listed.
 const P2P_MIN_SEARCH: Duration = Duration::from_secs(10);
+/// How long connecting looks for a TV that is no longer listed (about two sweeps).
+const PEER_SEARCH: Duration = Duration::from_secs(20);
 
 /// NetworkManager Wi-Fi Direct P2P Miracast discovery provider.
 pub struct WifiP2pDiscovery;
@@ -324,10 +326,6 @@ impl WifiP2pSession {
             .mac_address
             .as_deref()
             .ok_or_else(|| anyhow!("P2P device missing MAC address"))?;
-        let peer_path = device
-            .dbus_path
-            .as_deref()
-            .ok_or_else(|| anyhow!("P2P device missing D-Bus peer path"))?;
         let (iface, dev_path) = detect_wifi_p2p_interface()
             .await
             .ok_or_else(|| anyhow!("No NetworkManager Wi-Fi P2P device available"))?;
@@ -337,7 +335,9 @@ impl WifiP2pSession {
 
         let settings = p2p_connection_settings(&device.name, mac, rtsp_port, wps_pin);
 
-        let specific_obj = OwnedObjectPath::try_from(peer_path)?;
+        let specific_obj = find_peer(&conn, &dev_path, mac)
+            .await?
+            .ok_or_else(|| anyhow!("{} was not found over Wi-Fi Direct. Check that it is on, then scan again", device.name))?;
         let (_conn_path, active_path): (OwnedObjectPath, OwnedObjectPath) = nm
             .call("AddAndActivateConnection", &(settings, dev_path.clone(), specific_obj))
             .await
@@ -395,6 +395,46 @@ impl WifiP2pSession {
                 info!("Disconnected Wi-Fi Direct P2P group");
             }
     }
+}
+
+/// Current D-Bus path of the peer at `mac`, searching for it if NetworkManager no longer lists
+/// it. Peers expire soon after a scan and come back under a new path, so the path seen by the
+/// scan cannot be reused.
+async fn find_peer(
+    conn: &Connection,
+    dev_path: &OwnedObjectPath,
+    mac: &str,
+) -> Result<Option<OwnedObjectPath>> {
+    let p2p = Proxy::new(conn, NM_SERVICE, dev_path.as_str(), NM_P2P_IFACE).await?;
+    if let Some(path) = listed_peer(conn, &p2p, mac).await {
+        return Ok(Some(path));
+    }
+    info!("Wi-Fi Direct peer {mac} is no longer listed; searching for it");
+    let opts = HashMap::from([("timeout", Value::from(PEER_SEARCH.as_secs() as i32 + 2))]);
+    p2p.call::<_, _, ()>("StartFind", &(opts,))
+        .await
+        .context("start Wi-Fi Direct search")?;
+    let started = std::time::Instant::now();
+    let mut found = None;
+    while found.is_none() && started.elapsed() < PEER_SEARCH {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        found = listed_peer(conn, &p2p, mac).await;
+    }
+    let _ = p2p.call::<_, _, ()>("StopFind", &()).await;
+    Ok(found)
+}
+
+async fn listed_peer(conn: &Connection, p2p: &Proxy<'_>, mac: &str) -> Option<OwnedObjectPath> {
+    let paths: Vec<OwnedObjectPath> = p2p.get_property("Peers").await.ok()?;
+    for path in paths {
+        if let Ok(peer) = Proxy::new(conn, NM_SERVICE, path.as_str(), NM_PEER_IFACE).await
+            && let Ok(addr) = peer.get_property::<String>("HwAddress").await
+            && addr.eq_ignore_ascii_case(mac)
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 async fn read_active_conn_ipv4(conn: &Connection, active_proxy: &Proxy<'_>) -> Option<IpAddr> {
