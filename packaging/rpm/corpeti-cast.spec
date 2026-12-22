@@ -1,5 +1,5 @@
 Name:           corpeti-cast
-Version:        0.5.5
+Version:        0.5.6
 Release:        1%{?dist}
 Summary:        Ultra-low-latency Miracast (WFD R1/R2 + MS-MICE) wireless display caster for Linux
 
@@ -70,6 +70,10 @@ install -Dm644 packaging/gnome-extension/corpeti-cast@corpeti.dev/stylesheet.css
 %{_datadir}/gnome-shell/extensions/corpeti-cast@corpeti.dev/
 
 %changelog
+* Tue Dec 22 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.6-1
+- Fix screen casting over Wi-Fi Direct: use the address the TV assigns, search long enough to find it, and find it again when connecting
+- App: open with an empty TV list and scan again
+
 * Tue Dec 22 2026 Corpeti Cast Contributors <dev@corpeti.dev> - 0.5.5-1
 - Play media on TVs that answer Play only after loading the video (LG webOS)
 
