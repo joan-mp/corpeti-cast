@@ -14,6 +14,8 @@ const MEDIA_RENDERER: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport";
 const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl";
 const CONNECTION_MANAGER: &str = "urn:schemas-upnp-org:service:ConnectionManager";
+/// LG webOS answers `Play` only once the video has loaded (5.7 s measured on a NANO766QA).
+const PLAY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Media casting protocol spoken by a discovered [`Renderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -125,7 +127,7 @@ impl TransportState {
             "PLAYING" => Self::Playing,
             "PAUSED_PLAYBACK" | "PAUSED_RECORDING" => Self::Paused,
             "STOPPED" => Self::Stopped,
-            "TRANSITIONING" => Self::Transitioning,
+            "TRANSITIONING" | "LG_TRANSITIONING" => Self::Transitioning,
             "NO_MEDIA_PRESENT" => Self::NoMedia,
             _ => Self::Unknown,
         }
@@ -247,7 +249,7 @@ pub fn parse_ssdp_location(pkt: &[u8]) -> Option<String> {
 
 /// Fetches a device description; `None` if it is not a renderer with AVTransport.
 pub async fn describe(location: &str) -> Result<Option<Renderer>> {
-    let resp = http::request("GET", location, &[], &[]).await?;
+    let resp = http::request("GET", location, &[], &[], http::TIMEOUT).await?;
     if resp.status != 200 {
         bail!("HTTP {} for {location}", resp.status);
     }
@@ -255,7 +257,7 @@ pub async fn describe(location: &str) -> Result<Option<Renderer>> {
         return Ok(None);
     };
     if let Some((st, url)) = cm {
-        match soap_call(&url, &st, "GetProtocolInfo", &[]).await {
+        match soap_call(&url, &st, "GetProtocolInfo", &[], http::TIMEOUT).await {
             Ok(body) => {
                 renderer.sink_mimes = sink_mimes(&xml::text(&body, "Sink").unwrap_or_default())
             }
@@ -466,6 +468,7 @@ async fn soap_call(
     service_type: &str,
     action: &str,
     args: &[(&str, &str)],
+    timeout: Duration,
 ) -> Result<String> {
     let envelope = soap_envelope(service_type, action, args);
     let soap_action = format!("\"{service_type}#{action}\"");
@@ -477,6 +480,7 @@ async fn soap_call(
             ("SOAPACTION", &soap_action),
         ],
         envelope.as_bytes(),
+        timeout,
     )
     .await
     .with_context(|| format!("{action} request failed"))?;
@@ -515,6 +519,15 @@ pub struct Position {
 
 impl Renderer {
     async fn av(&self, action: &str, args: &[(&str, &str)]) -> Result<String> {
+        self.av_within(http::TIMEOUT, action, args).await
+    }
+
+    async fn av_within(
+        &self,
+        timeout: Duration,
+        action: &str,
+        args: &[(&str, &str)],
+    ) -> Result<String> {
         let mut all = vec![("InstanceID", "0")];
         all.extend_from_slice(args);
         soap_call(
@@ -522,6 +535,7 @@ impl Renderer {
             &self.av_transport_type,
             action,
             &all,
+            timeout,
         )
         .await
     }
@@ -533,7 +547,7 @@ impl Renderer {
         };
         let mut all = vec![("InstanceID", "0"), ("Channel", "Master")];
         all.extend_from_slice(args);
-        soap_call(url, st, action, &all).await
+        soap_call(url, st, action, &all, http::TIMEOUT).await
     }
 
     /// Loads `media` and starts playback.
@@ -550,7 +564,9 @@ impl Renderer {
     }
 
     pub async fn play(&self) -> Result<()> {
-        self.av("Play", &[("Speed", "1")]).await.map(drop)
+        self.av_within(PLAY_TIMEOUT, "Play", &[("Speed", "1")])
+            .await
+            .map(drop)
     }
 
     pub async fn pause(&self) -> Result<()> {
@@ -788,5 +804,35 @@ mod tests {
         assert_eq!(parse_time("00:00:07.500"), Some(7));
         assert_eq!(parse_time("NOT_IMPLEMENTED"), None);
         assert_eq!(parse_time(""), None);
+    }
+
+    #[test]
+    fn lg_loading_state_is_transitioning() {
+        assert_eq!(
+            TransportState::parse("LG_TRANSITIONING"),
+            TransportState::Transitioning
+        );
+    }
+
+    /// webOS answers Play only once the video has loaded, which can take over 5 s.
+    #[tokio::test]
+    async fn play_waits_for_a_tv_that_answers_after_loading() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut tv, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tv.read(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            tv.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (mut renderer, _) = parse_description(&format!("{base}/"), LG_DESC)
+            .unwrap()
+            .unwrap();
+        renderer.av_transport_url = format!("{base}/control.xml");
+        renderer.play().await.unwrap();
     }
 }

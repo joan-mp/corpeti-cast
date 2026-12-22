@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,7 @@ pub async fn request(
     url: &str,
     headers: &[(&str, &str)],
     body: &[u8],
+    timeout: Duration,
 ) -> Result<Response> {
     let u = Url::parse(url)?;
     let addr: SocketAddr = tokio::net::lookup_host((u.host.as_str(), u.port))
@@ -95,7 +96,7 @@ pub async fn request(
             .await?;
         parse_response(&raw)
     };
-    tokio::time::timeout(TIMEOUT, fut)
+    tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| anyhow!("{method} {url} timed out"))?
 }

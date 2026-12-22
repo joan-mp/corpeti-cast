@@ -832,7 +832,7 @@ class CorpetiCastWindow(Adw.ApplicationWindow):
                 probe = self.daemon.request({"cmd": "probe_media", "path": path}, timeout=15.0)
                 if isinstance(probe, dict) and probe.get("status") == "media_probe":
                     GLib.idle_add(self._apply_probe, path, probe.get("probe") or {})
-            resp = self.daemon.request(request, timeout=30.0)
+            resp = self.daemon.request(request, timeout=50.0)
             if not isinstance(resp, dict):
                 GLib.idle_add(self._show_error, "Could not reach corpeti-castd daemon.")
             elif resp.get("status") == "error":
